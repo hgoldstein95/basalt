@@ -51,6 +51,7 @@ theorem readByte_zero (n cursor : Nat) :
   next atEnd => rfl
   -- rfl
 
+/-- Reading k bytes gives 0 and advances the cursor by k -/
 theorem readNat_zero (n cursor k : Nat) :
   readNat { buffer := zeroByteArray n, cursor } k =
     (0, { buffer := zeroByteArray n, cursor := cursor + k }) := by
@@ -68,5 +69,50 @@ theorem readNat_zero (n cursor k : Nat) :
       simp only [List.foldl_cons, readByte_zero]
       simpa [Nat.add_assoc, Nat.add_comm 1] using ih (c + 1)
   simp [key]
+
+theorem zeroFuzz_pure {α : Type} (a : α) : ZeroFuzzRel (pure a) (pure a) := by
+  intro result zeroGave n start
+  cases zeroGave
+  exact ⟨start, rfl⟩
+
+theorem zeroFuzz_bind {α β : Type} {y : ZeroChoice α} {x : FuzzGen α}
+    {k' : α → ZeroChoice β} {k : α → FuzzGen β}
+    (hk : ∀ a, ZeroFuzzRel (k' a) (k a)) (hx : ZeroFuzzRel y x) :
+    ZeroFuzzRel (y >>= k') (x >>= k) := by
+  intro result zeroGave n start
+  obtain ⟨a, yGave, k'Gave⟩ := Option.bind_eq_some_iff.mp zeroGave
+  obtain ⟨middle, xRun⟩ := hx yGave n start
+  obtain ⟨finish, kRun⟩ := hk a k'Gave n middle
+  refine ⟨finish, ?_⟩
+  rw [StateT.run_bind, xRun]
+  exact kRun
+
+theorem zeroFuzz_map {α β : Type} {y : ZeroChoice α} {x : FuzzGen α} (f : α → β)
+    (hx : ZeroFuzzRel y x) : ZeroFuzzRel (f <$> y) (f <$> x) := by
+  rw [← bind_pure_comp, ← bind_pure_comp]
+  exact zeroFuzz_bind (fun a => zeroFuzz_pure (f a)) hx
+
+theorem zeroFuzz_default {α : Type} (x : FuzzGen α) : ZeroFuzzRel default x :=
+  fun zeroGave => nomatch zeroGave
+
+theorem zeroFuzz_choose (lo hi : Nat) (h : lo ≤ hi) :
+    ZeroFuzzRel (RandomChoice.choose (m := ZeroChoice) lo hi h)
+      (RandomChoice.choose (m := FuzzGen) lo hi h) := by
+  intro result zeroGave n start
+  cases zeroGave
+  refine ⟨start + bytesFor (hi - lo + 1), ?_⟩
+  simp [RandomChoice.choose, readNat_zero]
+
+theorem ZeroFuzzRel.admissible {α : Type} (x : FuzzGen α) :
+    Lean.Order.admissible fun y : ZeroChoice α => ZeroFuzzRel y x :=
+  Lean.Order.admissible_flatOrder _ (fun zeroGave => nomatch zeroGave)
+
+theorem genRel : GenRel ZeroChoice FuzzGen @ZeroFuzzRel where
+  pure := zeroFuzz_pure
+  bind := zeroFuzz_bind
+  map := zeroFuzz_map
+  default := zeroFuzz_default
+  choose := zeroFuzz_choose
+  admissible := ZeroFuzzRel.admissible
 
 end Basalt.Fuzz
