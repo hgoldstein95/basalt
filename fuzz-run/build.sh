@@ -28,6 +28,8 @@
 #                  leave uninstrumented, typically generator code, so that libFuzzer's feedback comes
 #                  from the code under test. Lakefiles pass it to clang (`lakefile.lean`, and see
 #                  fuzz-run/README.md, "Keeping generator code out of the signal").
+#   FUZZ_ALLOW_MATHLIB=1  lets another package's executable link Mathlib (uninstrumented, as any
+#                  dependency), for generators that bring their proofs' imports with them.
 set -euo pipefail
 # `-P` resolves symlinks so the roots match the physical paths Lake writes into the link response file
 # (e.g. a `/home` → `/local/home` symlink would otherwise misclassify every object in the scope check).
@@ -311,7 +313,12 @@ LAKE_RSP="$BUILD/bin/$FUZZ_EXE.rsp"
 # Mathlib in the link closure. Previously an accidental umbrella import failed the link and so
 # fenced itself; now that Lake derives the closure it would simply build Mathlib into the fuzzer.
 if grep -qi 'packages/mathlib' "$LAKE_RSP"; then
-  die "Mathlib entered the fuzz link closure: import the narrowest module, not an umbrella"
+  if [ -z "${FUZZ_ALLOW_MATHLIB:-}" ]; then
+    die "Mathlib entered the fuzz link closure: import the narrowest module, not an umbrella"
+  elif [ "$ROOT" = "$BASALT" ]; then
+    die "FUZZ_ALLOW_MATHLIB is for another package's executable: basalt-fuzz must stay Mathlib-free"
+  fi
+  echo "== Mathlib linked (FUZZ_ALLOW_MATHLIB): uninstrumented, as any dependency =="
 fi
 
 # The instrumentation scope, asserted in both directions: every first-party object carries
