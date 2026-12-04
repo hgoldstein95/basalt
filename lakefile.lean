@@ -17,6 +17,14 @@ require "leanprover-community" / mathlib @ git "v4.35.0"
 
 require splitmix from git "https://github.com/hgoldstein95/splitmix" @ "splitmix-0.3.0"
 
+/-- `FUZZ_SANCOV_IGNORELIST` (set by `fuzz-run/build.sh` to a copy named by its contents): functions
+left uninstrumented, so that generator code is not libFuzzer's signal (fuzz-run/README.md, "Keeping
+generator code out of the signal"). A downstream lakefile passes it on the same way. -/
+def ignorelistArgs : Array String :=
+  match run_io (IO.getEnv "FUZZ_SANCOV_IGNORELIST") with
+  | some f => #[s!"-fsanitize-coverage-ignorelist={f}"]
+  | none => #[]
+
 /-- SanitizerCoverage for `basalt-fuzz`: on only under `lake -R -Kfuzz=1`, which
 `fuzz-run/build.sh` passes, and off otherwise.
 
@@ -27,7 +35,7 @@ link: nothing but `basalt-fuzz` supplies the libFuzzer runtime that defines `__s
 `-K` options are the root package's alone, so a package that requires Basalt gets `fuzz` only by
 asking for it: ``require basalt … with NameMap.empty.insert `fuzz "true"``. -/
 def fuzzLeancArgs : Array String :=
-  if fuzz then #["-O1", "-fsanitize=fuzzer-no-link"] else #[]
+  if fuzz then #["-O1", "-fsanitize=fuzzer-no-link"] ++ ignorelistArgs else #[]
 
 /-- `Basalt`'s own flags, without `trace-cmp`: its comparisons (cursors, ranges) are never a target's,
 and only crowd the tables of compared values that `--cmp` and libFuzzer plant from (measured,
