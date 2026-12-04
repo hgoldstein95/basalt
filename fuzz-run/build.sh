@@ -24,6 +24,10 @@
 #   FUZZ_UNDER_TEST  the dependency packages that are code under test and so must be instrumented,
 #                  by flags in their own lakefiles (a package depending on Basalt names basalt, and
 #                  requires it with the option on: `with NameMap.empty.insert `fuzz "1"`).
+#   FUZZ_SANCOV_IGNORELIST  a SanitizerCoverage ignore list (`fun:` globs, one per line): functions to
+#                  leave uninstrumented, typically generator code, so that libFuzzer's feedback comes
+#                  from the code under test. Lakefiles pass it to clang (`lakefile.lean`, and see
+#                  fuzz-run/README.md, "Keeping generator code out of the signal").
 set -euo pipefail
 # `-P` resolves symlinks so the roots match the physical paths Lake writes into the link response file
 # (e.g. a `/home` → `/local/home` symlink would otherwise misclassify every object in the scope check).
@@ -42,11 +46,29 @@ if [ -f "$ROOT/fuzz-run/env.sh" ]; then . "$ROOT/fuzz-run/env.sh"
 elif [ -f "$BASALT/fuzz-run/env.sh" ]; then . "$BASALT/fuzz-run/env.sh"; fi
 
 OUT="$ROOT/fuzz-run/obj"; mkdir -p "$OUT"
+
 # Where the build lands: `.lake/build-fuzz` for Basalt's own (its lakefile moves a fuzz build there),
 # or the root package's build directory, which is its own lakefile's to choose. Found after the build.
 BUILD_DIRS=("$ROOT/.lake/build-fuzz" "$ROOT/.lake/build")
 
 die() { echo "== $* ==" >&2; exit 1; }
+
+# The ignore list, if any, is compiled from a copy named by its contents: Lake's trace records the
+# flag, not the file it names, so an edited list under the same path would leave objects compiled
+# against the old one. Only `fun:` entries are accepted, since the scope check below verifies by
+# function name. `IGNORE_RE` is the list as one extended regex over (unprefixed) symbol names.
+IGNORE_RE=""
+if [ -n "${FUZZ_SANCOV_IGNORELIST:-}" ]; then
+  [ -f "$FUZZ_SANCOV_IGNORELIST" ] || die "FUZZ_SANCOV_IGNORELIST: no file $FUZZ_SANCOV_IGNORELIST"
+  if grep -vE '^[[:space:]]*(#|$)|^fun:' "$FUZZ_SANCOV_IGNORELIST" >/dev/null; then
+    die "FUZZ_SANCOV_IGNORELIST: only fun: entries are supported (got: $(grep -vE '^[[:space:]]*(#|$)|^fun:' "$FUZZ_SANCOV_IGNORELIST" | head -1))"
+  fi
+  sum=$(sha256sum "$FUZZ_SANCOV_IGNORELIST" | cut -c1-16)
+  cp "$FUZZ_SANCOV_IGNORELIST" "$OUT/ignorelist-$sum.txt"
+  export FUZZ_SANCOV_IGNORELIST="$OUT/ignorelist-$sum.txt"
+  IGNORE_RE=$(sed -n 's/^fun:\(.*\)$/\1/p' "$FUZZ_SANCOV_IGNORELIST" | sed 's/[.^$+?(){}|[]/\\&/g; s/\*/.*/g' | paste -sd'|' -)
+  [ -n "$IGNORE_RE" ] || die "FUZZ_SANCOV_IGNORELIST: no fun: entries"
+fi
 
 # ---------------------------------------------------------------------------------------------
 # Platform detection
@@ -298,23 +320,47 @@ fi
 instrumented() { [ "$(nm -u "$1" 2>/dev/null | grep -c __sanitizer_cov_8bit_counters_init || true)" -gt 0 ]; }
 under_test() {           # a dependency that is code under test: its lakefile carries the coverage flags
   local p
-  for p in $FUZZ_UNDER_TEST; do case $1 in */.lake/packages/"$p"/*) return 0 ;; esac; done
+  # A package dependency by its packages directory, a path dependency by its own directory's name.
+  for p in $FUZZ_UNDER_TEST; do case $1 in */.lake/packages/"$p"/*|*/"$p"/.lake/*) return 0 ;; esac; done
   return 1
 }
+ignored_only() {          # every text symbol the object defines is on the ignore list
+  [ -n "$IGNORE_RE" ] || return 1
+  ! nm --defined-only "$1" 2>/dev/null | awk '$2 ~ /^[tTwW]$/ {print $3}' | sed 's/^_//' | grep -qvE "^($IGNORE_RE)$"
+}
 first_party=0
+ignored_party=0
+ignored_fns=0
 while IFS= read -r o; do
   if under_test "$o"; then
     instrumented "$o" || die "${o##*/ir/} is not instrumented: it is code under test"
     continue
   fi
+  # A dependency: in a packages directory (wherever that physically is), or outside the root (a path
+  # dependency). Everything else is first-party.
   case $o in
-    */.lake/packages/*)        # a dependency, wherever its packages directory physically is
-      ! instrumented "$o" || die "${o##*/ir/} is instrumented: coverage over a dependency's PRNG is noise" ;;
-    *)
-      instrumented "$o" || die "${o#"$IR"/} is not instrumented: check for overlapping library globs"
-      first_party=$((first_party + 1)) ;;
+    */.lake/packages/*) dep=1 ;;
+    "$ROOT"/*)          dep=0 ;;
+    *)                  dep=1 ;;
   esac
+  if [ "$dep" = 1 ]; then
+    ! instrumented "$o" || die "${o##*/ir/} is instrumented: coverage over a dependency's PRNG is noise"
+    continue
+  fi
+  if [ -n "$IGNORE_RE" ]; then
+    n=$(nm --defined-only "$o" 2>/dev/null | awk '$2 ~ /^[tTwW]$/ {print $3}' | sed 's/^_//' | grep -cE "^($IGNORE_RE)$" || true)
+    ignored_fns=$((ignored_fns + n))
+  fi
+  if ! instrumented "$o"; then
+    # Uninstrumented first-party code is allowed only when the ignore list accounts for all of it.
+    ignored_only "$o" || die "${o#"$IR"/} is not instrumented: check for overlapping library globs"
+    ignored_party=$((ignored_party + 1)); continue
+  fi
+  first_party=$((first_party + 1))
 done < <(grep -o '"[^"]*\.c\.o\.export"' "$LAKE_RSP" | tr -d '"')
+# A list that names nothing in the link is a typo, and would leave the build fully instrumented.
+[ -z "$IGNORE_RE" ] || [ "$ignored_fns" -gt 0 ] || die "FUZZ_SANCOV_IGNORELIST matches no first-party function"
+[ -z "$IGNORE_RE" ] || echo "== ignore list: $ignored_fns first-party functions uninstrumented ($ignored_party objects wholly) =="
 [ "$first_party" -gt 1 ] || die "only $first_party first-party object(s) linked: has the closure changed shape?"
 
 # libFuzzer finds the custom mutator with `dlsym(RTLD_DEFAULT, ...)`, and a lookup that fails is
