@@ -123,6 +123,11 @@ exhausting it is a give-up, not a pass. -/
 /-- info: runs=0 discards=30 counterexample=none gaveUp=true -/
 #guard_msgs in #eval do IO.println (summary (← runCampaign (propDiscard : PropM IO Unit) 10 (maxDiscardRatio := 3)))
 
+/- A time limit stops the campaign at its deadline, before the run budget: with a limit of zero
+seconds, it runs nothing. -/
+/-- info: runs=0 discards=0 counterexample=none gaveUp=false -/
+#guard_msgs in #eval do IO.println (summary (← runCampaign (propPass : PropM IO Unit) 1000000 (maxSeconds := some 0)))
+
 /- A discard budget of zero still runs every input that is not discarded. -/
 /-- info: runs=25 discards=0 counterexample=none gaveUp=false -/
 #guard_msgs in #eval do IO.println (summary (← runCampaign (propPass : PropM IO Unit) 25 (maxDiscardRatio := 0)))

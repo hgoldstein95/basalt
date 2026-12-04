@@ -45,9 +45,10 @@ before each of its runs, so that they count that test alone (`BASALT_COV_OUT`). 
 @[extern "basalt_cov_before_test"]
 opaque covBeforeTestImpl : BaseIO Unit
 
-/-- After a test of an `io-cov` campaign: record the edges it hit first (`BASALT_COV_OUT`). -/
+/-- After a test of an `io-cov` campaign: record the edges it hit first, and whether it was a
+discard (`BASALT_COV_OUT`). -/
 @[extern "basalt_cov_after_test"]
-opaque covAfterTestImpl : BaseIO Unit
+opaque covAfterTestImpl (discard : UInt8) : BaseIO Unit
 
 /-- Called at the conclusion of a run to report to the C code how many bytes it read
 (`FuzzResult.cursor`), which `--truncate` cuts the next mutation of its input to. -/
@@ -262,8 +263,11 @@ def fuzzBackend : Backend where
 against, in the same instrumented binary, with only the source of the choices changed. -/
 def ioCovCampaign (T : Property) (argv : Array String) : IO Unit :=
   campaign "IO (coverage counted)"
-    (do covBeforeTestImpl; let o ← runProp (T IO); covAfterTestImpl; pure o)
+    (do covBeforeTestImpl; let o ← runProp (T IO)
+        covAfterTestImpl (if o matches .error .discard then 1 else 0); pure o)
     (runsOf argv) (discardRatioOf argv)
+    -- libFuzzer's `-max_total_time=S`, so that a timed comparison stops every backend alike.
+    (argv.findSome? (fun a => (a.dropPrefix? "-max_total_time=").bind (·.toString.toNat?)))
 
 @[basalt_backend]
 def ioCovBackend : Backend where
