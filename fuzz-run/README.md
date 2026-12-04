@@ -158,6 +158,12 @@ This is also why `Basalt/PlausibleGen.lean` imports `Plausible.Gen` and not the 
 whose tactic frontend and deriving handlers would join the link. `build.sh` asserts that no Mathlib
 object is linked.
 
+Another package's generators may not be able to avoid it: generators derived with their proofs (by
+Specimen, say) import the proofs' modules, and those import Mathlib. `FUZZ_ALLOW_MATHLIB=1` lets such
+an executable link Mathlib, uninstrumented like any dependency, so it costs size and start-up but not
+coverage: on a Cedar target with Specimen-derived generators, 149 MB uninstrumented and 33 ms to
+start. `basalt-fuzz` itself must stay Mathlib-free, and `build.sh` refuses the option there.
+
 Elaboration is a separate matter from linking. `BasaltFuzz` is a default target, so `lake build`
 type-checks both fuzz targets, and `BasaltTest/Fuzz.lean` additionally pins `BuggyBST`'s `genBST`
 against the proved one, which is how a drift becomes a build failure. Only `BasaltFuzzMain` is left
