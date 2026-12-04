@@ -118,7 +118,9 @@ is what tells libFuzzer that a generator got one iteration further.
 runtime, the compiled C bridge, and three post-link assertions. Each assertion guards a property
 whose violation leaves a *working* fuzzer that searches badly rather than a build error: no Mathlib in
 Lake's link response file, the instrumentation scope in both directions (every first-party object in
-that response file references `__sanitizer_cov_8bit_counters_init`; no dependency object does), and
+that response file references `__sanitizer_cov_8bit_counters_init`, or with an [ignore
+list](#keeping-generator-code-out-of-the-signal) defines only listed functions; no dependency object
+does), and
 `LLVMFuzzerCustomMutator` still exported past `-Wl,-dead_strip`. The response file read is Lake's own,
 so the scope check covers exactly what was linked: `.lake/build-fuzz/ir/` additionally holds objects
 left behind by renamed modules, which enter no link and whose flags say nothing.
@@ -164,6 +166,33 @@ against the proved one, which is how a drift becomes a build failure. Only `Basa
 out. A `lean_lib` target stops at `.olean`s, so the default build emits no C for these modules at
 all: the sancov compile and the native link happen only when `basalt-fuzz` is requested, and
 `lake build` needs no C toolchain and no libFuzzer runtime.
+
+### Keeping generator code out of the signal
+
+libFuzzer keeps an input when it reaches a feature no earlier input did, anywhere in the instrumented
+code, and that code includes the generators (the scope above). Where the generator's own progress is
+the thing to reward, as in `long-n`, that is the point. Where the generator is large next to the code
+under test, it is noise: the fuzzer keeps, and spends its mutations on, inputs that are new only in how
+the generator ran. Measured on an external target, a Cedar property drawing from generators that
+Specimen derives (validator soundness over a fixed schema, 10 minutes × 5 trials, Linux x86_64):
+excluding the generators took the counters from 766,876 to 84,288, fuzzing's throughput up 2.8×, and
+fuzzing's Cedar coverage relative to random from −167 edges to +123.
+
+`FUZZ_SANCOV_IGNORELIST=<file> fuzz-run/build.sh` leaves the functions the file names uninstrumented.
+The file is clang's SanitizerCoverage ignore list, restricted to `fun:` globs. The exclusion is by
+function name because a generator's live code is a specialization in the module that instantiates it
+(above), and a specialization keeps the generator's name first (`<generator>___at___<site>`). It also
+drops `trace-cmp` in those functions, so their comparisons stay out of [`--cmp`](#planting-compared-values)'s
+table. Basalt's own libraries pass the list to clang (`ignorelistArgs`, `lakefile.lean`); a downstream
+package's lakefile appends `-fsanitize-coverage-ignorelist=$FUZZ_SANCOV_IGNORELIST` to its own fuzz
+flags. `build.sh` compiles from a copy named by the list's contents, since Lake's trace records the
+flag and not the file. Its scope check then accepts an uninstrumented first-party object only if every
+function it defines is on the list, and a list that matches no first-party function is an error.
+
+Basalt's own runtime is one more such choice: a downstream package that requires Basalt without the
+`fuzz` option links it uninstrumented. On the Cedar target above, instrumenting Basalt's runtime as
+well made no measurable difference (+149 edges against +123); on `long-n` it is what the table above
+measures.
 
 ## Build
 
