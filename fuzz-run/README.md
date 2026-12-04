@@ -248,10 +248,19 @@ because a saved artifact *is* a `FuzzGen` byte buffer and has no meaning as a PR
 Basalt's own plumbing, and that differs between backends. With `BASALT_COV_OUT=<file>`, `fuzz` and
 `io-cov` write every edge of the instrumented code as `<offset> <first run>` at exit (`0`: never hit;
 the offset is from the executable base, so `nm` attributes it to a function), and `<file>.time` the
-elapsed milliseconds at every 1000th run: coverage as a function of tests and of time, restricted to
-whichever functions the comparison is about. Both read the same SanitizerCoverage counters of the same
-binary, cleared before each test: libFuzzer clears them for `fuzz`, and `io-cov` itself, in place of
-libFuzzer's loop, which a random campaign has no use for and would pay for in time.
+elapsed milliseconds and the discards so far at every 1000th run: coverage as a function of tests and
+of time, restricted to whichever functions the comparison is about. Both read the same
+SanitizerCoverage counters of the same binary, cleared before each test: libFuzzer clears them for
+`fuzz`, and `io-cov` itself, in place of libFuzzer's loop, which a random campaign has no use for and
+would pay for in time.
+
+Three options keep a comparison fair. `io-cov` honours `-max_total_time=S`, so a timed comparison
+stops every backend alike (a campaign killed from outside writes no dump). `BASALT_COV_ACCEPTED_ONLY=1`
+leaves a discarded test's edges out of the dump, so a property that rejects inputs is credited only
+with what its accepted ones reached; libFuzzer already ignores a rejected run's features in its search.
+And `fuzz-run/coverage-report.py BINARY COV…` turns dumps into curves restricted by function name
+(`--only`), with whole ignore lists left out (`--exclude-list`): generator code can drive the fuzzer
+and still be left out of what is reported.
 
 ### How fast each backend finds a bug
 
