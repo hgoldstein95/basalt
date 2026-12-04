@@ -121,42 +121,51 @@ static struct {
   size_t n;                  /* counters                                                          */
   uint32_t runs;             /* tests counted so far                                              */
   uint64_t *ms;              /* `ms[k]`: milliseconds elapsed at test `1000 * (k + 1)`            */
-  size_t nms, cap_ms;
+  uint32_t *dsc;             /* `dsc[k]`: discarded tests among the first `1000 * (k + 1)`         */
+  size_t nms, cap_ms, cap_dsc;
+  uint32_t discards;         /* discarded tests so far                                            */
+  int accepted_only;         /* `BASALT_COV_ACCEPTED_ONLY`: a discarded test's edges are not counted */
   struct timespec t0;        /* when the campaign started                                         */
 } g_cov;
 
 /* After a test: count it, record each counter it hit for the first time, and at every 1000th test the
-   elapsed time. The counters are the test's own, since they are cleared before it. */
-static void basalt_cov_accumulate(void) {
+   elapsed time and the discards so far. The counters are the test's own, since they are cleared
+   before it. */
+static void basalt_cov_accumulate(int discard) {
   g_cov.runs++;
-  /* Most counters are zero, so they are read a word at a time and only a word's nonzero bytes are
-     visited. */
-  const uint8_t *c = __start___sancov_cntrs;
-  size_t i = 0;
+  if (discard) g_cov.discards++;
+  if (!(discard && g_cov.accepted_only)) {
+    /* Most counters are zero, so they are read a word at a time and only a word's nonzero bytes are
+       visited. */
+    const uint8_t *c = __start___sancov_cntrs;
+    size_t i = 0;
 #if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
-  for (; i + 8 <= g_cov.n; i += 8) {
-    uint64_t w;
-    memcpy(&w, c + i, 8);
-    while (w) {
-      unsigned k = (unsigned)__builtin_ctzll(w) / 8;   /* the lowest nonzero byte, counter i + k */
-      if (!g_cov.first[i + k]) g_cov.first[i + k] = g_cov.runs;
-      w &= ~(0xffULL << (8 * k));
+    for (; i + 8 <= g_cov.n; i += 8) {
+      uint64_t w;
+      memcpy(&w, c + i, 8);
+      while (w) {
+        unsigned k = (unsigned)__builtin_ctzll(w) / 8;   /* the lowest nonzero byte, counter i + k */
+        if (!g_cov.first[i + k]) g_cov.first[i + k] = g_cov.runs;
+        w &= ~(0xffULL << (8 * k));
+      }
     }
-  }
 #endif
-  for (; i < g_cov.n; i++)
-    if (c[i] && !g_cov.first[i]) g_cov.first[i] = g_cov.runs;
+    for (; i < g_cov.n; i++)
+      if (c[i] && !g_cov.first[i]) g_cov.first[i] = g_cov.runs;
+  }
   if (g_cov.runs % 1000 == 0) {
     struct timespec t;
     clock_gettime(CLOCK_MONOTONIC, &t);
     g_cov.ms = basalt_grow_buf(g_cov.ms, &g_cov.cap_ms, g_cov.nms + 1, sizeof *g_cov.ms);
+    g_cov.dsc = basalt_grow_buf(g_cov.dsc, &g_cov.cap_dsc, g_cov.nms + 1, sizeof *g_cov.dsc);
+    g_cov.dsc[g_cov.nms] = g_cov.discards;
     g_cov.ms[g_cov.nms++] = (uint64_t)(t.tv_sec - g_cov.t0.tv_sec) * 1000 +
                             (uint64_t)((t.tv_nsec - g_cov.t0.tv_nsec) / 1000000);
   }
 }
 
 /* At exit: write `<offset> <first test>` for every counter to `BASALT_COV_OUT`, and
-   `<tests> <milliseconds>` at every 1000th test to `<file>.time`. */
+   `<tests> <milliseconds> <discards>` at every 1000th test to `<file>.time`. */
 static void basalt_cov_dump(void) {
   const char *path = getenv("BASALT_COV_OUT");
   if (!g_cov.first || !path) return;
@@ -171,7 +180,7 @@ static void basalt_cov_dump(void) {
   snprintf(tpath, sizeof tpath, "%s.time", path);
   if ((f = fopen(tpath, "w"))) {
     for (size_t k = 0; k < g_cov.nms; k++)
-      fprintf(f, "%zu %llu\n", 1000 * (k + 1), (unsigned long long)g_cov.ms[k]);
+      fprintf(f, "%zu %llu %u\n", 1000 * (k + 1), (unsigned long long)g_cov.ms[k], g_cov.dsc[k]);
     fclose(f);
   }
 }
@@ -185,6 +194,8 @@ static void basalt_cov_init(void) {
   if ((size_t)(__stop___sancov_pcs - __start___sancov_pcs) != 2 * g_cov.n) return;
   g_cov.first = calloc(g_cov.n, sizeof *g_cov.first);
   if (!g_cov.first) return;
+  const char *acc = getenv("BASALT_COV_ACCEPTED_ONLY");
+  g_cov.accepted_only = acc && acc[0] && strcmp(acc, "0") != 0;
   atexit(basalt_cov_dump);
   clock_gettime(CLOCK_MONOTONIC, &g_cov.t0);
 }
@@ -200,8 +211,8 @@ LEAN_EXPORT lean_object *basalt_cov_before_test(void) {
   return lean_box(0);
 }
 
-LEAN_EXPORT lean_object *basalt_cov_after_test(void) {
-  if (g_cov.first) basalt_cov_accumulate();
+LEAN_EXPORT lean_object *basalt_cov_after_test(uint8_t discard) {
+  if (g_cov.first) basalt_cov_accumulate(discard);
   return lean_box(0);
 }
 
@@ -974,7 +985,7 @@ static int basalt_hy_random_test(const uint8_t *Data, size_t Size) {
   g_hy.judged.fresh = 0;
   uint8_t code = basalt_apply(g_hy.cfg.run_random, Data, Size);
   g_stats.random++;
-  if (g_cov.first) basalt_cov_accumulate();
+  if (g_cov.first) basalt_cov_accumulate(code == 2);
   if (code == 1) {
     /* The Lean side reported it and saved the recorded bytes. Exit past libFuzzer: its exit hook
        would save the buffer in hand as the crash, and that buffer is not this test's input. */
@@ -999,7 +1010,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *Data, size_t Size) {
   uint8_t code = basalt_apply(g_run, Data, Size);
 
   g_stats.runs++;
-  if (g_cov.first) basalt_cov_accumulate();
+  if (g_cov.first) basalt_cov_accumulate(code == 2);
   if (g_cursor > Size) {
     g_stats.starved++;
     if (g_cursor - Size > g_stats.max_deficit) g_stats.max_deficit = g_cursor - Size;
