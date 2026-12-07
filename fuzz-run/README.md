@@ -179,7 +179,7 @@ excluding the generators took the counters from 766,876 to 84,288, fuzzing's thr
 fuzzing's Cedar coverage relative to random from −167 edges to +123.
 
 `FUZZ_SANCOV_IGNORELIST=<file> fuzz-run/build.sh` leaves the functions the file names uninstrumented.
-The file is clang's SanitizerCoverage ignore list, restricted to `fun:` globs. The exclusion is by
+The file is clang's SanitizerCoverage ignore list, restricted to `fun:` entries with `*` as the only wildcard (so that `build.sh`'s check reads it exactly as clang does). The exclusion is by
 function name because a generator's live code is a specialization in the module that instantiates it
 (above), and a specialization keeps the generator's name first (`<generator>___at___<site>`). It also
 drops `trace-cmp` in those functions, so their comparisons stay out of [`--cmp`](#planting-compared-values)'s
