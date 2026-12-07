@@ -41,6 +41,12 @@ every backend. -/
 def runsOf (argv : Array String) (default : Nat := 100000) : Nat :=
   natFlag argv "-runs=" default
 
+/-- The time limit in seconds, read from `-max_total_time=S`. `0`, as in libFuzzer, means no limit. -/
+def maxSecondsOf (argv : Array String) : Option Nat :=
+  match (flagValue? argv "-max_total_time=").bind String.toNat? with
+  | some 0 => none
+  | s => s
+
 /-- How many inputs may be discarded per requested run before the campaign gives up, read from
 `-discard_ratio=N`. QuickCheck's `maxDiscardRatio`, spelled as a flag. -/
 def discardRatioOf (argv : Array String) (default : Nat := 10) : Nat :=

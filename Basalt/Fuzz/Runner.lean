@@ -267,7 +267,7 @@ def ioCovCampaign (T : Property) (argv : Array String) : IO Unit :=
         covAfterTestImpl (if o matches .error .discard then 1 else 0); pure o)
     (runsOf argv) (discardRatioOf argv)
     -- libFuzzer's `-max_total_time=S`, so that a timed comparison stops every backend alike.
-    (argv.findSome? (fun a => (a.dropPrefix? "-max_total_time=").bind (·.toString.toNat?)))
+    (maxSecondsOf argv)
 
 @[basalt_backend]
 def ioCovBackend : Backend where

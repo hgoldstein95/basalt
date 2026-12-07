@@ -283,7 +283,7 @@ SanitizerCoverage counters of the same binary, cleared before each test: libFuzz
 `fuzz`, and `io-cov` itself, in place of libFuzzer's loop, which a random campaign has no use for and
 would pay for in time.
 
-Three options keep a comparison fair. `io-cov` honours `-max_total_time=S`, so a timed comparison
+Three options keep a comparison fair. `io-cov` honours `-max_total_time=S` (`0`: no limit, as in libFuzzer), so a timed comparison
 stops every backend alike (a campaign killed from outside writes no dump). `BASALT_COV_ACCEPTED_ONLY=1`
 leaves a discarded test's edges out of the dump, so a property that rejects inputs is credited only
 with what its accepted ones reached; libFuzzer already ignores a rejected run's features in its search.
