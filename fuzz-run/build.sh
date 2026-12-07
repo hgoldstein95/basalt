@@ -66,7 +66,12 @@ if [ -n "${FUZZ_SANCOV_IGNORELIST:-}" ]; then
   sum=$(sha256sum "$FUZZ_SANCOV_IGNORELIST" | cut -c1-16)
   cp "$FUZZ_SANCOV_IGNORELIST" "$OUT/ignorelist-$sum.txt"
   export FUZZ_SANCOV_IGNORELIST="$OUT/ignorelist-$sum.txt"
-  IGNORE_RE=$(sed -n 's/^fun:\(.*\)$/\1/p' "$FUZZ_SANCOV_IGNORELIST" | sed 's/[.^$+?(){}|[]/\\&/g; s/\*/.*/g' | paste -sd'|' -)
+  # LLVM reads these entries as globs, in which `?`, `[...]`, `{...}` and `\` are also special. The
+  # check below must match exactly what the compiler excluded, so only `*` is accepted as a wildcard.
+  if sed -n 's/^fun://p' "$FUZZ_SANCOV_IGNORELIST" | grep -q '[][?{}\\]'; then
+    die "FUZZ_SANCOV_IGNORELIST: only * is supported as a wildcard (got: $(sed -n 's/^fun://p' "$FUZZ_SANCOV_IGNORELIST" | grep '[][?{}\\]' | head -1))"
+  fi
+  IGNORE_RE=$(sed -n 's/^fun:\(.*\)$/\1/p' "$FUZZ_SANCOV_IGNORELIST" | sed 's/[.^$+()|]/\\&/g; s/\*/.*/g' | paste -sd'|' -)
   [ -n "$IGNORE_RE" ] || die "FUZZ_SANCOV_IGNORELIST: no fun: entries"
 fi
 
@@ -360,7 +365,7 @@ while IFS= read -r o; do
 done < <(grep -o '"[^"]*\.c\.o\.export"' "$LAKE_RSP" | tr -d '"')
 # A list that names nothing in the link is a typo, and would leave the build fully instrumented.
 [ -z "$IGNORE_RE" ] || [ "$ignored_fns" -gt 0 ] || die "FUZZ_SANCOV_IGNORELIST matches no first-party function"
-[ -z "$IGNORE_RE" ] || echo "== ignore list: $ignored_fns first-party functions uninstrumented ($ignored_party objects wholly) =="
+[ -z "$IGNORE_RE" ] || echo "== ignore list: $ignored_fns first-party functions matched by the ignore list ($ignored_party objects wholly) =="
 [ "$first_party" -gt 1 ] || die "only $first_party first-party object(s) linked: has the closure changed shape?"
 
 # libFuzzer finds the custom mutator with `dlsym(RTLD_DEFAULT, ...)`, and a lookup that fails is
