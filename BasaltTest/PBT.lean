@@ -170,6 +170,9 @@ runs           : 0 (30 discarded)
 
 #guard runsOf #["-runs=7"] == 7
 #guard runsOf #["some-dir", "-max_len=64"] 5 == 5
+#guard maxSecondsOf #["-max_total_time=30"] == some 30
+#guard maxSecondsOf #["-max_total_time=0"] == none
+#guard maxSecondsOf #["-runs=7"] == none
 #guard (findBackend [ioBackend, plausibleBackend] none).map (·.name) == some "io"
 #guard (findBackend [ioBackend, plausibleBackend] (some "plausible")).map (·.name) == some "plausible"
 #guard (findBackend [ioBackend, plausibleBackend] (some "fuzz")).isNone

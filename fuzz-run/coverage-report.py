@@ -33,7 +33,9 @@ nm = subprocess.run(["nm", "-n", "--defined-only", a.binary], capture_output=Tru
 for line in nm.stdout.splitlines():
     parts = line.split()
     if len(parts) == 3 and parts[1] in "tTwW":
-        addrs.append(int(parts[0], 16)); names.append(parts[2].lstrip("_"))
+        # One leading underscore stripped, as build.sh's scope check does (macOS prefixes C symbols).
+        name = parts[2][1:] if parts[2].startswith("_") else parts[2]
+        addrs.append(int(parts[0], 16)); names.append(name)
 
 globs = []
 for f in a.exclude_list:
