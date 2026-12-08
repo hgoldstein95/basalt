@@ -167,17 +167,84 @@ def deepBeta : Expr → Option Expr
     else none
   | _ => none
 
-/-- The deep-weakening oracle on a closed program, with `checkCache`'s result codes. -/
-@[export basalt_system_f_check_deep]
-def checkDeep (program : Expr) : UInt8 :=
+/-- Beta steps that each omit one weakening or lowering. -/
+inductive Fault where
+  | capturedType | staleTypeIndex | capturedTerm | termAcrossType
+  deriving BEq
+
+def Fault.label : Fault → String
+  | .capturedType => "type beta captures a type variable"
+  | .staleTypeIndex => "type beta leaves a stale outer index"
+  | .capturedTerm => "term beta captures a term variable"
+  | .termAcrossType => "term beta captures a type in its argument"
+
+def faultyBeta (fault : Fault) : Expr → Option Expr
+  | .app (.abs _ body) argument =>
+    some (substTermWith (fault != .capturedTerm) (fault != .termAcrossType) argument 0 body)
+  | .typeApp (.typeAbs body) argument =>
+    some (transformTypes
+      (substituteWith (fault != .capturedType) (fault != .staleTypeIndex) argument) 0 body)
+  | _ => none
+
+/-- A mutant beta step on a closed program, with `checkCache`'s result codes: a failure is a step
+where the mutant and the reference differ and the mutant's result has a different, well-formed
+type. -/
+def checkMutant (beta : Expr → Option Expr) (program : Expr) : UInt8 :=
   match infer 0 [] program with
   | none => 2
   | some expected =>
     let changed := contextualSteps
-      (fun redex => (deepBeta redex).filter (fun candidate => some candidate != referenceBeta redex))
+      (fun redex => (beta redex).filter (fun candidate => some candidate != referenceBeta redex))
       program
     if !changed.any (fun edited => (infer 0 [] edited).any (· != expected)) then 0
     else if (contextualSteps referenceBeta program).all (infer 0 [] · == some expected) then 1
     else 2
+
+/-- `faultyBeta` that fires only on a type redex whose argument has a universal, whose body has a
+type abstraction, and whose body is at least three binders deep: the same fault, much rarer. -/
+def gatedBeta (fault : Fault) : Expr → Option Expr
+  | redex@(.typeApp (.typeAbs body) argument) =>
+    if hasUniversal argument && containsTypeAbs body && binderDepth body ≥ 3 then
+      faultyBeta fault redex
+    else none
+  | _ => none
+where
+  containsTypeAbs : Expr → Bool
+    | .typeAbs _ => true
+    | .abs _ body => containsTypeAbs body
+    | .app fn argument => containsTypeAbs fn || containsTypeAbs argument
+    | .typeApp fn _ => containsTypeAbs fn
+    | .var _ => false
+  binderDepth : Expr → Nat
+    | .typeAbs body | .abs _ body => binderDepth body + 1
+    | .app fn argument => max (binderDepth fn) (binderDepth argument)
+    | .typeApp fn _ => binderDepth fn
+    | .var _ => 0
+
+/-- A term's skeleton: its constructors, with every variable index erased. -/
+def skeleton : Expr → Expr
+  | .var _ => .var 0
+  | .abs type body => .abs (eraseType type) (skeleton body)
+  | .app fn argument => .app (skeleton fn) (skeleton argument)
+  | .typeAbs body => .typeAbs (skeleton body)
+  | .typeApp fn type => .typeApp (skeleton fn) (eraseType type)
+where
+  eraseType : FType → FType
+    | .var _ => .var 0
+    | .arrow domain codomain => .arrow (eraseType domain) (eraseType codomain)
+    | .all body => .all (eraseType body)
+
+/-- A checker that memoises inferred types by skeleton, for terms of at least five nodes, answers
+`right` with `left`'s type when their skeletons agree; with `checkCache`'s result codes. -/
+def checkShapeCache (left right : Expr) : UInt8 :=
+  match infer ambientDepth ambientContext left, infer ambientDepth ambientContext right with
+  | some leftType, some rightType =>
+    if termNodes left ≥ 5 && skeleton left == skeleton right && leftType != rightType then 1 else 0
+  | _, _ => 2
+
+/-- The deep-weakening oracle on a closed program. -/
+@[export basalt_system_f_check_deep]
+def checkDeep (program : Expr) : UInt8 :=
+  checkMutant deepBeta program
 
 end Basalt.Examples.SystemF
