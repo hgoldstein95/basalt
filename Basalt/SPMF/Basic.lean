@@ -60,8 +60,8 @@ instance : Lean.Order.PartialOrder (SPMF α) where
   rel_antisymm h₁ h₂ := by ext; grind
 
 /-- The supremum of a chain is the SPMF where each point is maximally defined. -/
-noncomputable def csupFun {α : Type u} (c : Set (SPMF α)) : α → ℝ≥0∞ :=
-  fun a => ⨆ f ∈ c, f a
+noncomputable def csupFun {α : Type u} (c : SPMF α → Prop) : α → ℝ≥0∞ :=
+  fun a => ⨆ f, ⨆ (_ : c f), f a
 
 /-- A sum of suprema along a chain is at most the supremum of the sums. -/
 theorem tsum_iSup₂_le_of_chain {c : SPMF α → Prop} (hc : chain c) (g : SPMF α → α → ℝ≥0∞)
@@ -76,7 +76,7 @@ theorem tsum_iSup₂_le_of_chain {c : SPMF α → Prop} (hc : chain c) (g : SPMF
   exact iSup_mono fun _ => ENNReal.sum_le_tsum s
 
 /-- `csupFun` is a valid SPMF. -/
-theorem csupFun_sum_le_one {c : Set (SPMF α)} (h_chain : chain c) : (∑' a, csupFun c a) ≤ 1 :=
+theorem csupFun_sum_le_one {c : SPMF α → Prop} (h_chain : chain c) : (∑' a, csupFun c a) ≤ 1 :=
   (tsum_iSup₂_le_of_chain h_chain (fun p a => p a) fun _ _ h => h).trans
     (iSup₂_le fun p _ => p.tsum_coe)
 

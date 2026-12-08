@@ -78,7 +78,7 @@ theorem Tree.genLeftist.sound_complete :
     rw [IsSoundFor.iff_obs]
     walk fixpoint [Nat.arbitrary.sound_complete.sound.obs]
     all_goals simp_all [Tree.isLeftist]
-    all_goals omega
+    omega
   case complete =>
     intro t
     induction t generalizing lo with

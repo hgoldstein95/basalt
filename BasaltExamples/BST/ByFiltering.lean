@@ -49,7 +49,7 @@ def Tree.genTree [Gen G] (lo hi : Int) (h : lo ≤ hi) (n : Nat) : G (Tree Int) 
         return node l x r)
     ] (by simp)
 termination_by n
-decreasing_by all_goals omega
+decreasing_by omega
 
 /-- Draws from `Tree.genTree` until the tree drawn is a search tree. -/
 def Tree.genBSTByFiltering [Gen G] (lo hi : Int) (h : lo ≤ hi := by gen_side_condition)
