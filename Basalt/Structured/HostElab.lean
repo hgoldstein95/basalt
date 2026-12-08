@@ -137,8 +137,11 @@ elab_rules : term <= expectedType
     let ctx : HostCompiler := { backend := g, recursive := some (self.getId, recursive) }
     let env := [input]
     let compiledBody ← hostExpr ctx env body
-    let compiled ← hostOperation ctx ``HostSizedRecursion.fixSized
-      [← hostPureLambda env budget, fallback, ← `(term| fun $recursive => $compiledBody)]
+    let position := (← getFileMap).toPosition ((← getRef).getPos?.getD 0)
+    let declaration := (← getDeclName?).getD .anonymous
+    let name := Syntax.mkStrLit s!"{declaration}:{position.line}:{position.column}"
+    let compiled ← hostOperation ctx ``HostSizedRecursion.fixSizedNamed
+      [name, ← hostPureLambda env budget, fallback, ← `(term| fun $recursive => $compiledBody)]
     withMacroExpansion (← getRef) compiled <| elabTerm compiled expectedType
 
 end Basalt.Structured

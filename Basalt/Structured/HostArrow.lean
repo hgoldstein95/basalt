@@ -43,6 +43,11 @@ depth and the tracing runner must supply enough fuel. -/
 class HostSizedRecursion (G : Type → Type → Type u) where
   fixSized : [Incremental.CompareInput α] →
     (α → Nat) → G α β → (G α β → G α β) → G α β
+  /-- `fixSized` with a name for the fixpoint. A backend that pairs one fixpoint's unfoldings, as
+  `ArrowFuzz` does for transplants, needs the name; the rest ignore it. -/
+  fixSizedNamed : [Incremental.CompareInput α] →
+    String → (α → Nat) → G α β → (G α β → G α β) → G α β :=
+    fun _ budget fallback body => fixSized budget fallback body
 
 instance : HostSizedRecursion TraceArrow where
   fixSized _ _ body := TraceArrow.fix body
