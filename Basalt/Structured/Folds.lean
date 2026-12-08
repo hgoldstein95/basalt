@@ -6,7 +6,7 @@ namespace Basalt.Structured
 def caseSTLC {A R : Type} (literal : A × Bool → R) (varCase : A × Nat → R)
     (abs : A × (STLC.Ty × STLC.Term) → R) (app : A × (STLC.Term × STLC.Term) → R)
     (input : A × STLC.Term) : R :=
-  match h : input.2 with
+  match _h : input.2 with
   | .Bool b => literal (input.1, b)
   | .Var n => varCase (input.1, n)
   | .Abs t body => abs (input.1, (t, body))
@@ -16,7 +16,7 @@ def caseSTLC {A R : Type} (literal : A × Bool → R) (varCase : A × Nat → R)
 def foldSTLC {A R : Type} (literal : A × Bool → R) (varCase : A × Nat → R)
     (abs : A × (STLC.Ty × R) → R) (app : A × (R × R) → R)
     (input : A × STLC.Term) : R :=
-  match h : input.2 with
+  match _h : input.2 with
   | .Bool b => literal (input.1, b)
   | .Var n => varCase (input.1, n)
   | .Abs t body => abs (input.1, (t, foldSTLC literal varCase abs app (input.1, body)))
