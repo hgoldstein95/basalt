@@ -234,7 +234,7 @@ example (n : Nat) : (1 : ℝ≥0∞) ≤ (byCases n : SPMF Nat).mass := by
   rw [SPMF.mass_eq_obs]
   walk
   trace_state
-  all_goals simp
+  simp
 
 -- `suchThat` terminates when its generator does and rejects with a chance below `1`, both of which
 -- the bound leaves to the arithmetic.

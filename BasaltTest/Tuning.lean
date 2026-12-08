@@ -264,7 +264,7 @@ def genWF [Gen G] (fuel : Nat) : G (BST.Tree Nat) :=
         return .node l 0 r)
     ] (by simp)
 termination_by fuel
-decreasing_by all_goals omega
+decreasing_by omega
 
 /-- Well-founded recursion passes an `ih` landing in the generator's own monad;
     the two applications of it are the two holes. -/
@@ -403,7 +403,7 @@ def genWFCompiled [Gen G] (fuel : Nat) : G (BST.Tree Nat) :=
         let r ← genWFCompiled (fuel - 1)
         return .node l 0 r)]
 termination_by fuel
-decreasing_by all_goals omega
+decreasing_by omega
 
 example [Gen G] (fuel : Nat) :
     (genWFCompiled.tuned genWFCompiled.defaults fuel : G (BST.Tree Nat)) = genWFCompiled fuel :=
