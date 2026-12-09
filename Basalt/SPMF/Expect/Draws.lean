@@ -53,7 +53,7 @@ Read the module docstring for why this sum is the expected number of draws until
 theorem tsum_prob_vectorOf_miss_le {E : Set α} {q : ℝ≥0∞} (hq : q ≤ prob g E) :
     ∑' N, prob (vectorOf N g) {xs | ∀ x ∈ xs, x ∉ E} ≤ q⁻¹ := by
   calc ∑' N, prob (vectorOf N g) {xs | ∀ x ∈ xs, x ∉ E}
-      ≤ ∑' N, (1 - q) ^ N := ENNReal.tsum_le_tsum fun N => prob_vectorOf_miss_le g hq N
+      ≤ ∑' N, (1 - q) ^ N := tsum_le_tsum fun N => prob_vectorOf_miss_le g hq N
     _ = q⁻¹ := by
         rw [ENNReal.tsum_geometric,
           ENNReal.sub_sub_cancel ENNReal.one_ne_top (le_one_of_le_prob g hq)]
@@ -96,8 +96,8 @@ theorem tsum_prob_vectorOf_someMiss_le {ι : Type} (s : Finset ι) (E : ι → S
     ∑' N, prob (vectorOf N g) {xs | ∃ i ∈ s, ∀ x ∈ xs, x ∉ E i} ≤ ∑ i ∈ s, (q i)⁻¹ := by
   calc ∑' N, prob (vectorOf N g) {xs | ∃ i ∈ s, ∀ x ∈ xs, x ∉ E i}
       ≤ ∑' N, ∑ i ∈ s, (1 - q i) ^ N :=
-        ENNReal.tsum_le_tsum fun N => prob_vectorOf_someMiss_le g s E q hq N
-    _ = ∑ i ∈ s, ∑' N, (1 - q i) ^ N := Summable.tsum_finsetSum fun _ _ => ENNReal.summable
+        tsum_le_tsum fun N => prob_vectorOf_someMiss_le g s E q hq N
+    _ = ∑ i ∈ s, ∑' N, (1 - q i) ^ N := Summable.tsum_finsetSum fun _ _ => CompleteLattice.summable
     _ = ∑ i ∈ s, (q i)⁻¹ := by
         refine Finset.sum_congr rfl fun i hi => ?_
         rw [ENNReal.tsum_geometric,

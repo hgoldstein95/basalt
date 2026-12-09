@@ -24,7 +24,7 @@ namespace Mix
 
 theorem average_mix_mono {lo hi : Nat} {F F' : ULift.{u} {x : Nat // lo ≤ x ∧ x ≤ hi} → ℝ≥0∞}
     (h : ∀ a, F a ≤ F' a) : Mix.average.mix lo hi F ≤ Mix.average.mix lo hi F' :=
-  ENNReal.tsum_le_tsum fun a => by gcongr; exact h a
+  tsum_le_tsum fun a => by gcongr; exact h a
 
 private theorem sum_weighted_le {γ : Type v} {F : γ → ℝ≥0∞} {cs gs}
     (h : Weighted (· ≤ ·) F cs gs) :

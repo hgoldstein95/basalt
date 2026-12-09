@@ -146,7 +146,7 @@ open Classical in
 finite superadditivity alone, a total mass being the supremum of finite ones. -/
 noncomputable def dist (x : WordModel σ α) : SPMF α :=
   ⟨fun a => src.E (x.runE fun b _ => if b = a then 1 else 0), by
-    rw [ENNReal.tsum_eq_iSup_sum]
+    rw [tsum_eq_iSup_sum]
     refine iSup_le fun s => (src.sum_le s _).trans ((src.mono fun st => ?_).trans (src.const 1).le)
     simp only [WordModel.runE]
     cases x.run st with
