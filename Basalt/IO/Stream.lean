@@ -38,7 +38,7 @@ private noncomputable def wordLaw : Measure UInt64 :=
 
 private instance : IsProbabilityMeasure wordLaw := ⟨by
   rw [wordLaw, Measure.sum_apply _ MeasurableSet.univ]
-  simp only [Measure.smul_apply, Measure.dirac_apply_of_mem (Set.mem_univ _), smul_eq_mul, mul_one]
+  simp only [smul_apply, Measure.dirac_apply_of_mem (Set.mem_univ _), smul_eq_mul, mul_one]
   exact SPMF.mass_uniformWord⟩
 
 /-- The law of the stream: every word independent and uniform. -/

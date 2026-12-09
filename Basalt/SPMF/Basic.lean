@@ -47,7 +47,7 @@ theorem tsum_coe_ne_top (p : SPMF α) : ∑' a, p a ≠ ∞ := by
 
 theorem coe_le_one (p : SPMF α) (a : α) : p a ≤ 1 := by
   have h₁ := p.tsum_coe
-  have h₂ := ENNReal.le_tsum (f := p) a
+  have h₂ := le_tsum (f := p) a
   grind only
 
 theorem apply_ne_top (p : SPMF α) (a : α) : p a ≠ ∞ :=
@@ -67,13 +67,13 @@ noncomputable def csupFun {α : Type u} (c : SPMF α → Prop) : α → ℝ≥0�
 theorem tsum_iSup₂_le_of_chain {c : SPMF α → Prop} (hc : chain c) (g : SPMF α → α → ℝ≥0∞)
     (hg : ∀ p q, p ⊑ q → ∀ a, g p a ≤ g q a) :
     ∑' a, ⨆ p, ⨆ (_ : c p), g p a ≤ ⨆ p, ⨆ (_ : c p), ∑' a, g p a := by
-  rw [ENNReal.tsum_eq_iSup_sum]
+  rw [tsum_eq_iSup_sum]
   refine iSup_le fun s => ?_
   simp_rw [iSup_subtype']
   rw [ENNReal.finsetSum_iSup fun ⟨p, hp⟩ ⟨q, hq⟩ => (hc p q hp hq).elim
     (fun h => ⟨⟨q, hq⟩, fun a => ⟨hg p q h a, le_rfl⟩⟩)
     (fun h => ⟨⟨p, hp⟩, fun a => ⟨le_rfl, hg q p h a⟩⟩)]
-  exact iSup_mono fun _ => ENNReal.sum_le_tsum s
+  exact iSup_mono fun _ => sum_le_tsum s
 
 /-- `csupFun` is a valid SPMF. -/
 theorem csupFun_sum_le_one {c : SPMF α → Prop} (h_chain : chain c) : (∑' a, csupFun c a) ≤ 1 :=
@@ -107,7 +107,8 @@ noncomputable def bind (p : SPMF α) (f : α → SPMF β) : SPMF β := by
   refine ⟨fun b => ∑' a, p a * f a b, ?pf⟩
   have p_prop := p.tsum_coe
   have : ∑' (b : β) (a : α), p a * f a b ≤ ∑' (a : α), p a := by
-    simp [ENNReal.tsum_comm, ENNReal.tsum_mul_left, ENNReal.tsum_le_tsum, mul_le_of_le_one_right']
+    simp only [tsum_comm (f := fun b a => p a * f a b), ENNReal.tsum_mul_left]
+    exact tsum_le_tsum fun a => mul_le_of_le_one_right' (f a).tsum_coe
   grind only
 
 noncomputable instance : Monad SPMF where
@@ -117,12 +118,12 @@ noncomputable instance : Monad SPMF where
 instance : MonoBind SPMF where
   bind_mono_left {_ _} {p₁ p₂ f} h b := by
     simp only [Bind.bind, bind]
-    apply ENNReal.tsum_le_tsum
+    apply tsum_le_tsum
     intro a
     exact mul_le_mul_left (h a) _
   bind_mono_right {_ _} {p f₁ f₂} h b := by
     simp only [Bind.bind, bind]
-    apply ENNReal.tsum_le_tsum
+    apply tsum_le_tsum
     intro a
     exact mul_le_mul_right (h a b) _
 
@@ -197,7 +198,7 @@ theorem bind_assoc (m : SPMF α) (f : α → SPMF β) (g : β → SPMF γ) :
   · congr; ext b
     rw [ENNReal.tsum_mul_right]
     rfl
-  rw [ENNReal.tsum_comm]
+  rw [tsum_comm]
   congr; ext a
   rw [← ENNReal.tsum_mul_left]
   congr; ext b
@@ -257,7 +258,7 @@ theorem csup_apply {c : SPMF α → Prop} (hc : chain c) (a : α) :
   have hge : ∀ b, ⨆ f, ⨆ (_ : c f), f b ≤ (CCPO.csup hc) b :=
     fun b => iSup₂_le (fun f hf => le_csup hc hf b)
   have hsum : ∑' b, ⨆ f, ⨆ (_ : c f), f b ≤ 1 :=
-    (ENNReal.tsum_le_tsum hge).trans (tsum_coe _)
+    (tsum_le_tsum hge).trans (tsum_coe _)
   exact le_antisymm
     ((csup_le hc (fun f hf b => le_iSup₂_of_le f hf le_rfl) :
         CCPO.csup hc ⊑ ⟨fun b => ⨆ f, ⨆ (_ : c f), f b, hsum⟩) a)
