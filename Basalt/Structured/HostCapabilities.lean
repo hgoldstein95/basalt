@@ -20,6 +20,7 @@ class HostBranch (G : Type → Type → Type u) where
 
 class HostChoose (G : Type → Type → Type u) where
   choose : G Nat Nat
+  chooseAs : ChoiceKind → G Nat Nat := fun _ => choose
 
 instance (priority := low) [HostArrow G LeanFn] : HostLift G where
   lift := HostArrow.arr
@@ -35,5 +36,6 @@ instance (priority := low) [HostArrow G LeanFn] : HostBranch G where
 
 instance (priority := low) [HostArrow G LeanFn] : HostChoose G where
   choose := HostArrow.choose
+  chooseAs := HostArrow.chooseAs
 
 end Basalt.Structured

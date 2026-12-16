@@ -152,6 +152,10 @@ definition, and the definition is right here to run.
   caught only by `fuzz-run/build.sh` and the `basalt-fuzz` CI workflow; a drift from the proved
   `genBST` is caught by `BasaltTest/Fuzz.lean`. Anything added to the link closure must stay
   Mathlib-free: import the narrowest module, not an umbrella.
+- **Etna workloads** (ports of Etna's benchmark tasks, and the opt-in `basalt-etna-suite` that runs
+  every search on them) — [Basalt/Examples/Etna/README.md](Basalt/Examples/Etna/README.md). Edits
+  for any `HostArrow` generator — [Basalt/Structured/ArrowFuzz.lean](Basalt/Structured/ArrowFuzz.lean);
+  for a plain `Gen` — [Basalt/Fuzz/Addressed.lean](Basalt/Fuzz/Addressed.lean).
 
 ## Gotchas (symptom → cause → pointer)
 

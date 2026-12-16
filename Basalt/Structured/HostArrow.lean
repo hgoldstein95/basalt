@@ -5,6 +5,12 @@ namespace Basalt.Structured
 
 abbrev LeanFn (α β : Type) := α → β
 
+/-- Where a choice's value goes, as `host_generator` reads it from the source: into a branch
+condition, into another generator's input, or neither. -/
+inductive ChoiceKind where
+  | data | context | selector
+  deriving BEq, Hashable, Repr, Inhabited
+
 /-- The operations shared by tracing and incremental replay on Lean types.
 A backend selects its pure arrow representation. Recursion can be provided
 separately by backends that agree on its contract. -/
@@ -15,6 +21,9 @@ class HostArrow (G : Type → Type → Type u) (P : outParam (Type → Type → 
   both : [Incremental.CompareInput α] → G α β → G α γ → G α (β × γ)
   branch : [Incremental.CompareInput α] → P α Bool → G α β → G α β → G α β
   choose : G Nat Nat
+  /-- `choose`, told where its value goes. A backend that sizes its edits by that, as `ArrowFuzz`
+  does, needs it; the rest ignore it. -/
+  chooseAs : ChoiceKind → G Nat Nat := fun _ => choose
 
 instance : HostArrow TraceArrow LeanFn where
   pure f := TraceArrow.arr f
@@ -36,10 +45,9 @@ def arr [HostArrow G LeanFn] (f : α → β) : G α β := HostArrow.pure f
 
 end HostArrow
 
-/-- Recursion for a body whose maximum call depth is known from its input.
-The replay backend uses the supplied bound and fallback. Tracing keeps its
-runner-supplied fuel. For agreement, the body must stay within its declared
-depth and the tracing runner must supply enough fuel. -/
+/-- Bounded recursion. The input sets the unfolding budget, and every
+recursive call consumes one unfolding. At zero the backend runs the fallback.
+Use `HostCalls.fixWellFounded` for recursion justified by a decreasing relation. -/
 class HostSizedRecursion (G : Type → Type → Type u) where
   fixSized : [Incremental.CompareInput α] →
     (α → Nat) → G α β → (G α β → G α β) → G α β
@@ -50,7 +58,8 @@ class HostSizedRecursion (G : Type → Type → Type u) where
     fun _ budget fallback body => fixSized budget fallback body
 
 instance : HostSizedRecursion TraceArrow where
-  fixSized _ _ body := TraceArrow.fix body
+  fixSized budget fallback body := fun fuel path input =>
+    TraceArrow.fixBounded fallback body (budget input) fuel path input
 
 instance : HostSizedRecursion Incremental.Replay where
   fixSized budget fallback body :=
@@ -86,6 +95,13 @@ def fixWellFounded [HostCalls G] [Incremental.CompareInput α]
     (body : (input : α) → ((next : α) → order.rel next input → G Unit β) → G Unit β) :
     G α β :=
   dispatch (unfold body)
+
+/-- Use a natural-valued rank without installing a global order for the input type. -/
+def fixBy [HostCalls G] [Incremental.CompareInput α] (rank : α → Nat)
+    (body : (input : α) → ((next : α) → rank next < rank input → G Unit β) → G Unit β) :
+    G α β :=
+  letI : WellFoundedRelation α := measure rank
+  fixWellFounded body
 
 end HostCalls
 

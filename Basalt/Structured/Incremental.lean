@@ -44,6 +44,41 @@ def Patch.child (patch : Patch) (side : Nat) : Patch :=
         simp [Patch.apply, Patch.child, Draws.child, h] at step ⊢
         exact step
 
+/-- Replace every draw in a region. The replacement receives addresses relative to it. -/
+def Draws.replaceRegion : Path → Draws → Draws → Draws
+  | [], replacement, _ => replacement
+  | side :: target, replacement, base => fun path bound => match path with
+    | [] => base [] bound
+    | key :: rest =>
+      if key = side then replaceRegion target replacement (base.child key) rest bound
+      else base path bound
+
+/-- An update changes either a finite list of points or a whole structural region. -/
+inductive Edit where
+  | points (patch : Patch)
+  | region (path : Path) (replacement : Draws)
+
+def Edit.apply : Edit → Draws → Draws
+  | .points patch => patch.apply
+  | .region path replacement => Draws.replaceRegion path replacement
+
+def Edit.child : Edit → Nat → Edit
+  | .points patch, side => .points (patch.child side)
+  | .region [] replacement, side => .region [] (replacement.child side)
+  | .region (key :: rest) replacement, side =>
+    if side = key then .region rest replacement else .points []
+
+@[simp] theorem Edit.child_apply (edit : Edit) (draws : Draws) (side : Nat) :
+    (edit.apply draws).child side = (edit.child side).apply (draws.child side) := by
+  cases edit with
+  | points patch => exact Patch.child_apply patch draws side
+  | region region replacement =>
+    cases region with
+    | nil => rfl
+    | cons head rest =>
+      funext path bound
+      by_cases h : side = head <;> simp [Edit.apply, Edit.child, Draws.replaceRegion, Draws.child, Patch.apply, h]
+
 /-- A relative trace. Pairing and sequencing link two existing traces in
 constant time, so a cache hit does not require copying a subtree's events. -/
 inductive Trace where
@@ -80,29 +115,39 @@ structure Replay (α β : Type) where
     Cache draws input → { result : Result β // result = eval draws input }
   start : (draws : Draws) → (input : α) → Cache draws input
   recompute : {draws : Draws} → {old : α} → Cache draws old →
-    (patch : Patch) → (input : α) → Option (PLift (old = input)) →
-    Cache (patch.apply draws) input × List Path
+    (edit : Edit) → (input : α) → Option (PLift (old = input)) →
+    Cache (edit.apply draws) input × List Path
 
 namespace Replay
 
 /-- The second component lists maximal reused subtrees by relative address. -/
+def updateEdit (arrow : Replay α β) [CompareInput α] {draws : Draws} {old : α}
+    (cache : arrow.Cache draws old) (edit : Edit) (input : α) :
+    arrow.Cache (edit.apply draws) input × List Path :=
+  match edit with
+  | .points [] =>
+    match CompareInput.same old input with
+    | some ⟨equal⟩ => (equal ▸ cache, [[]])
+    | none => arrow.recompute cache (.points []) input none
+  | edit => arrow.recompute cache edit input none
+
+def updateEditSameInput (arrow : Replay α β) {draws : Draws} {input : α}
+    (cache : arrow.Cache draws input) (edit : Edit) :
+    arrow.Cache (edit.apply draws) input × List Path :=
+  match edit with
+  | .points [] => (cache, [[]])
+  | edit => arrow.recompute cache edit input (some ⟨rfl⟩)
+
 def update (arrow : Replay α β) [CompareInput α] {draws : Draws} {old : α}
     (cache : arrow.Cache draws old) (patch : Patch) (input : α) :
     arrow.Cache (patch.apply draws) input × List Path :=
-  match patch with
-  | [] =>
-    match CompareInput.same old input with
-    | some ⟨equal⟩ => (equal ▸ cache, [[]])
-    | none => arrow.recompute cache [] input none
-  | edit :: rest => arrow.recompute cache (edit :: rest) input none
+  arrow.updateEdit cache (.points patch) input
 
 /-- Replay an edit when the caller already knows that the input is unchanged. -/
 def updateSameInput (arrow : Replay α β) {draws : Draws} {input : α}
     (cache : arrow.Cache draws input) (patch : Patch) :
     arrow.Cache (patch.apply draws) input × List Path :=
-  match patch with
-  | [] => (cache, [[]])
-  | edit :: rest => arrow.recompute cache (edit :: rest) input (some ⟨rfl⟩)
+  arrow.updateEditSameInput cache (.points patch)
 
 theorem updateSameInput_correct (arrow : Replay α β) {draws : Draws} {input : α}
     (cache : arrow.Cache draws input) (patch : Patch) :
@@ -119,7 +164,7 @@ theorem update_correct (arrow : Replay α β) [CompareInput α] {draws : Draws} 
 @[simp] theorem update_unchanged (arrow : Replay α β) [DecidableEq α] {draws : Draws}
     {input : α} (cache : arrow.Cache draws input) :
     arrow.update cache [] input = (cache, [[]]) := by
-  simp [update, CompareInput.same] <;> rfl
+  simp [update, updateEdit, CompareInput.same] <;> rfl
 
 private def leaf (run : Draws → α → Result β) : Replay α β where
   eval := run
@@ -165,14 +210,14 @@ private def packSeq (f : Replay α β) (g : Replay β γ) {draws : Draws} {input
     rfl⟩
 
 private def updateChild (arrow : Replay α β) [CompareInput α] {draws : Draws} {old : α}
-    (patch : Patch) (side : Nat) (cache : arrow.Cache (draws.child side) old) (input : α)
+    (patch : Edit) (side : Nat) (cache : arrow.Cache (draws.child side) old) (input : α)
     (same : Option (PLift (old = input))) :
     arrow.Cache ((patch.apply draws).child side) input × List Path :=
   let childPatch := patch.child side
   let (updated, reused) := match same with
-    | none => arrow.update cache childPatch input
-    | some ⟨equal⟩ => arrow.updateSameInput (equal ▸ cache) childPatch
-  (by simpa only [Patch.child_apply] using updated, reused.map (side :: ·))
+    | none => arrow.updateEdit cache childPatch input
+    | some ⟨equal⟩ => arrow.updateEditSameInput (equal ▸ cache) childPatch
+  (by simpa only [Edit.child_apply] using updated, reused.map (side :: ·))
 
 def seq (f : Replay α β) (g : Replay β γ) [CompareInput α] [CompareInput β] : Replay α γ where
   eval := evalSeq f g
@@ -246,7 +291,7 @@ private def startArm (yes no : Replay α β) (selected : Bool) (draws : Draws) (
 
 private def updateArm (yes no : Replay α β) [CompareInput α] (old new : Bool)
     {draws : Draws} {oldInput : α} (cache : ArmState yes no old draws oldInput)
-    (patch : Patch) (input : α) (same : Option (PLift (oldInput = input))) :
+    (patch : Edit) (input : α) (same : Option (PLift (oldInput = input))) :
     ArmState yes no new (patch.apply draws) input × List Path :=
   match old, new with
   | true, true => updateChild yes patch 0 cache input same
@@ -286,7 +331,7 @@ def dispatch (program : α → Replay Unit β) [CompareInput α] : Replay α β 
       | none => CompareInput.same old input
     match same with
     | some ⟨equal⟩ =>
-      let (child, reused) := arrow.updateSameInput (equal ▸ cache.state) patch
+      let (child, reused) := arrow.updateEditSameInput (equal ▸ cache.state) patch
       (packDispatch arrow child, reused)
     | none => (packDispatch arrow (arrow.start (patch.apply draws) ()), [])
 
@@ -296,7 +341,7 @@ def withInput (arrow : Replay α β) (input : α) : Replay Unit β where
   Cache draws _ := arrow.Cache draws input
   read := arrow.read
   start draws _ := arrow.start draws input
-  recompute cache patch _ _ := arrow.updateSameInput cache patch
+  recompute cache patch _ _ := arrow.updateEditSameInput cache patch
 
 private def callResult (result : Result β) : Result β :=
   ⟨result.value, .call result.trace⟩

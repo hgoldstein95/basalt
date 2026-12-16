@@ -83,3 +83,7 @@ lean_exe «basalt-fuzz» where
   root := `BasaltFuzzMain
   moreLeancArgs := fuzzLeancArgs
   moreLinkArgs := #["@fuzz-run/obj/link.rsp"]
+
+/-- Etna's workloads under every search, the generator held fixed (`Basalt/Examples/Etna/README.md`). -/
+lean_exe «basalt-etna-suite» where
+  root := `BasaltEtnaSuite

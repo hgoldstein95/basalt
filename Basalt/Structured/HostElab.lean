@@ -20,6 +20,8 @@ syntax "host_both(" term ", " term ")" : term
 private structure HostCompiler where
   backend : TSyntax `term
   recursive : Option (Name × TSyntax `ident) := none
+  /-- The kind of the `choose` being compiled, when its binding was classified. -/
+  chooseKind : Option ChoiceKind := none
 
 private abbrev HostBindings := List (TSyntax `ident)
 
@@ -61,6 +63,44 @@ private def hostBranch (ctx : HostCompiler) (env : HostBindings) (condition : TS
   let predicate ← hostPureLambda env (← `(term| if $condition then true else false))
   hostOperation ctx ``HostBranch.branch [predicate, yes, no]
 
+private def choiceKindTerm : ChoiceKind → TermElabM (TSyntax `term)
+  | .data => `(term| ChoiceKind.data)
+  | .context => `(term| ChoiceKind.context)
+  | .selector => `(term| ChoiceKind.selector)
+
+private partial def mentions (names : List Name) (stx : Syntax) : Bool :=
+  (stx.isIdent && names.contains stx.getId) || stx.getArgs.any (mentions names)
+
+/-- Whether a statement or expression applies a generator: `host_call`, `host_both`, or a plain
+application, which the compiler reads as one. -/
+private def isCall (stx : Syntax) : Bool :=
+  match stx with
+  | `(term| host_call($_, $_)) | `(term| host_both($_, $_)) | `(term| $_:ident $_) => true
+  | _ => false
+
+/-- Where the value bound to `name` goes in the statements after it: a branch condition reached
+through pure `let`s makes it a selector, an argument of a generator call a context, anything else
+data. A syntactic reading, so flow through a callee's own branches is not seen. -/
+private partial def classifyChoice (name : Name) (rest : Array Syntax) : ChoiceKind := Id.run do
+  let mut tainted := [name]
+  let mut kind := ChoiceKind.data
+  for item in rest.toList.flatMap flatten do
+    let k := item.getKind
+    if k == ``Lean.Parser.Term.doIf && mentions tainted item[1] then return .selector
+    if k == ``termIfThenElse && mentions tainted item[1] then return .selector
+    if k == ``Lean.Parser.Term.doLet && mentions tainted item[3] then
+      tainted := item[3][0][0][0].getId :: tainted
+    if k == ``Lean.Parser.Term.doLetArrow && mentions tainted item[3][3] &&
+        isCall (unwrap item[3][3]) then kind := .context
+    if k == ``Lean.Parser.Term.doExpr && isCall item[0] && mentions tainted item[0] then
+      kind := .context
+  return kind
+where
+  unwrap (stx : Syntax) : Syntax :=
+    if stx.getKind == ``Lean.Parser.Term.doExpr then stx[0] else stx
+  /-- Every node, in source order, so nested blocks' statements are visited after their parent. -/
+  flatten (stx : Syntax) : List Syntax := stx :: stx.getArgs.toList.flatMap flatten
+
 mutual
 private partial def hostExpr (ctx : HostCompiler) (env : HostBindings) (stx : Syntax) :
     TermElabM (TSyntax `term) := withRef stx do
@@ -78,7 +118,10 @@ private partial def hostExpr (ctx : HostCompiler) (env : HostBindings) (stx : Sy
     if env.any (fun name => name.getId == fn.getId) then
       throwErrorAt fn "a generator call cannot use a name shadowed by a value binding"
     let arrow ←
-      if fn.getId == `choose then hostOperation ctx ``HostChoose.choose
+      if fn.getId == `choose then
+        match ctx.chooseKind with
+        | some kind => hostOperation ctx ``HostChoose.chooseAs [← choiceKindTerm kind]
+        | none => hostOperation ctx ``HostChoose.choose
       else if let some (name, arrow) := ctx.recursive then
         if fn.getId == name then pure ⟨arrow.raw⟩
         else throwErrorAt fn "use host_call(arrow, input) for a feature-defined operation"
@@ -104,7 +147,8 @@ private partial def hostBlock (ctx : HostCompiler) (env : HostBindings) (items :
           decl[1].getArgs.isEmpty && (sampled || decl[2].getArgs.isEmpty) do
         throwErrorAt first "host generator bindings must be simple identifiers without annotations"
       if rest.isEmpty then throwErrorAt first "a binding needs a continuation"
-      let value ← if sampled then hostExpr ctx env (hostUnwrapDo decl[3])
+      let kind := classifyChoice name.getId rest
+      let value ← if sampled then hostExpr { ctx with chooseKind := some kind } env (hostUnwrapDo decl[3])
         else liftHost ctx env ⟨decl[4]⟩
       let preserved ← hostOperation ctx ``HostLift.lift [← `(term| id)]
       let extended ← hostOperation ctx ``HostBoth.both [preserved, value]

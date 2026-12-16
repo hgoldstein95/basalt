@@ -270,6 +270,13 @@ def fix (body : TraceArrow α β → TraceArrow α β) : TraceArrow α β
   | 0, _, _ => failTrace "recursion fuel exhausted"
   | n + 1, path, x => (body (fun _ p y => fix body n p y)).call n path x
 
+/-- Unfold a bounded fixpoint and run its fallback at depth zero.
+The runner's fuel is still available to separately fuelled arrows in the body. -/
+def fixBounded (fallback : TraceArrow α β)
+    (body : TraceArrow α β → TraceArrow α β) : Nat → TraceArrow α β
+  | 0 => fallback
+  | n + 1 => (body (fixBounded fallback body n)).call
+
 /-- Execute with structural streams. This also supports host-language types
 that are outside the reified `Ty` universe. -/
 def runAddressed (arrow : TraceArrow α β) (fuel : Nat) (input : α)

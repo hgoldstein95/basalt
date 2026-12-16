@@ -52,6 +52,10 @@ structure Draw where
   path : Path
   bound : Nat
   value : Nat
+  /-- Where the value goes (`ChoiceKind`); `data` when the generator did not say. -/
+  kind : ChoiceKind := .data
+  /-- The draw's place within its innermost fixpoint, the same in every unfolding and every run. -/
+  site : UInt64 := 0
   deriving Inhabited
 
 /-- One unfolding of a fixpoint: its address, effective seed, the fixpoint's tag, and the draws it
@@ -95,7 +99,7 @@ abbrev FuzzArrow (α β : Type) := α → FuzzM β
 private def override? (s : St) : Option Override :=
   if s.overrides.isEmpty then none else s.overrides[s.address]?
 
-def choose : FuzzArrow Nat Nat := fun hi => do
+def chooseAs (kind : ChoiceKind) : FuzzArrow Nat Nat := fun hi => do
   let s ← get
   if s.draws.size ≥ s.fuel then failure
   let value := match s.script with
@@ -104,8 +108,11 @@ def choose : FuzzArrow Nat Nat := fun hi => do
       | some (.value value) => value % (hi + 1)
       | some (.seed seed) => ((SplitMix.ofSeed seed).randNat 0 hi).1
       | none => ((SplitMix.ofSeed s.seed).randNat 0 hi).1
-  set { s with draws := s.draws.push ⟨s.path, hi, value⟩ }
+  let draw : Draw := { path := s.path, bound := hi, value, kind, site := child s.relative s.tag }
+  set { s with draws := s.draws.push draw }
   return value
+
+def choose : FuzzArrow Nat Nat := chooseAs .data
 
 /-- A rule is a branch arm at a position in a fixpoint's body. A run's features are its rules, each
 with up to `derivK - 1` enclosing rules. -/
@@ -154,6 +161,7 @@ instance : HostArrow FuzzArrow LeanFn where
   both f g := fun input => return (← within 0 (f input), ← within 1 (g input))
   branch := branch
   choose := choose
+  chooseAs := chooseAs
 
 instance : HostSizedRecursion FuzzArrow where
   fixSized budget fallback body := fixSized 0 budget fallback body
@@ -186,6 +194,9 @@ def Run.pinned (run : Run β) (root : UInt64) : Input :=
 
 inductive Operator where
   | point | reroll | copy | donor
+  /-- `point` sized by the draw's kind: a selector takes another value, anything else moves to a
+  neighbour, so a data edit stays small. -/
+  | nudge
   deriving BEq, Repr, Inhabited
 
 /-- Copy `source`'s region of `donor` onto `target`: its seed, and its overrides rebased. -/
@@ -200,6 +211,87 @@ def transplant (input : Input) (target : Region) (donor : Input) (source : Regio
 private def pick (rng : SplitMix) (size : Nat) : Nat × SplitMix :=
   let (word, next) := rng.nextUInt64
   (word.toNat % max size 1, next)
+
+/-- `nudge`'s new value for `draw`: another value for a selector, a neighbour otherwise. -/
+def nudged (draw : Draw) (rng : SplitMix) : Nat :=
+  let (shift, rng) := pick rng draw.bound
+  let (up, _) := pick rng 2
+  if draw.kind == .selector then (draw.value + 1 + shift) % (draw.bound + 1)
+  else if up == 0 && draw.value < draw.bound || draw.value == 0 then draw.value + 1
+  else draw.value - 1
+
+/-- Per static site, the edits made there and how many draws they removed in total. -/
+abbrev SiteReach := Std.HashMap UInt64 (Nat × Nat)
+
+def SiteReach.record (reach : SiteReach) (site : UInt64) (gone : Nat) : SiteReach :=
+  let (edits, total) := reach.getD site (0, 0)
+  reach.insert site (edits + 1, total + gone)
+
+/-- The draws of the innermost fixpoint unfolding that contains draw `index`. -/
+def unfoldingSize (run : Run β) (index : Nat) : Nat :=
+  let sizes := run.regions.filterMap fun region =>
+    if region.first ≤ index && index < region.stop then some (region.stop - region.first) else none
+  sizes.foldl min run.draws.size
+
+/-- How much of `run` an edit at draw `index` is expected to disturb: for a selector, its
+`unfoldingSize`; for any other draw, the mean number of draws earlier edits at its site removed. -/
+def disturbance (reach : SiteReach) (run : Run β) (index : Nat) : Float :=
+  let draw := run.draws[index]!
+  if draw.kind == .selector then (unfoldingSize run index).toFloat
+  else
+    let (edits, gone) := reach.getD draw.site (0, 0)
+    if edits == 0 then 0 else gone.toFloat / edits.toFloat
+
+/-- A point edit at a draw picked with probability proportional to `1 / (1 + disturbance)`, so
+choices known to change much of the run are rarely the ones edited. -/
+def editCalm (reach : SiteReach) (parent : Run β) (rng : SplitMix) : Option (Input × Draw) := do
+  let (root, rng) := rng.nextUInt64
+  let candidates := (List.range parent.draws.size).filter fun i => parent.draws[i]!.bound > 0
+  let weights := candidates.map fun i => 1 / (1 + disturbance reach parent i)
+  let total := weights.foldl (· + ·) 0
+  if candidates.isEmpty then none
+  let (word, rng) := rng.nextUInt64
+  let target := word.toFloat / 18446744073709551616.0 * total
+  let (chosen, _) := (candidates.zip weights).foldl (init := (candidates.getLast!, 0)) fun
+    (found, before) (i, w) => if before ≤ target && target < before + w then (i, before + w)
+      else (found, before + w)
+  let draw ← parent.draws[chosen]?
+  let (shift, _) := pick rng draw.bound
+  return ((parent.pinned root).set draw.path (.value ((draw.value + 1 + shift) % (draw.bound + 1))), draw)
+
+/-- A move along one contour of the space, for a scheduler that weighs moves by what they find. -/
+inductive Contour where
+  /-- Redraw a selector whose unfolding holds more than a quarter of the run's draws. -/
+  | largeSelector
+  /-- Redraw any other selector. -/
+  | smallSelector
+  /-- Redraw a draw that is not a selector. -/
+  | data
+  /-- Reroll a whole fixpoint unfolding. -/
+  | reroll
+  deriving BEq, Repr, Inhabited
+
+/-- A point edit at a draw of the contour's class, uniform among them; `none` when it has none. -/
+def editContour (move : Contour) (parent : Run β) (rng : SplitMix) : Option (Input × Path) := do
+  if move == .reroll then
+    let (root, rng) := rng.nextUInt64
+    let (index, rng) := pick rng parent.regions.size
+    let region ← parent.regions[index]?
+    return (((parent.pinned root).clearUnder region.path).set region.path (.seed rng.nextUInt64.1),
+      region.path)
+  let (root, rng) := rng.nextUInt64
+  let fits := fun i =>
+    let draw := parent.draws[i]!
+    draw.bound > 0 && match move with
+      | .largeSelector => draw.kind == .selector && 4 * unfoldingSize parent i > parent.draws.size
+      | .smallSelector => draw.kind == .selector && 4 * unfoldingSize parent i ≤ parent.draws.size
+      | _ => draw.kind != .selector
+  let candidates := (List.range parent.draws.size).filter fits
+  let (index, rng) := pick rng candidates.length
+  let draw ← parent.draws[← candidates[index]?]?
+  let (shift, _) := pick rng draw.bound
+  return ((parent.pinned root).set draw.path (.value ((draw.value + 1 + shift) % (draw.bound + 1))),
+    draw.path)
 
 /-- A region, with probability proportional to the draws it contains, so a transplant favours the
 large regions near the root. -/
@@ -230,6 +322,11 @@ def edit (operator : Operator) (parent : Run β) (rng : SplitMix)
     let draw ← sites[index]?
     let (shift, _) := pick rng draw.bound
     return (input.set draw.path (.value ((draw.value + 1 + shift) % (draw.bound + 1))), draw.path)
+  | .nudge =>
+    let sites := parent.draws.filter (·.bound > 0)
+    let (index, rng) := pick rng sites.size
+    let draw ← sites[index]?
+    return (input.set draw.path (.value (nudged draw rng)), draw.path)
   | .reroll =>
     let (index, rng) := pick rng parent.regions.size
     let region ← parent.regions[index]?
