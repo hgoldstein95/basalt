@@ -199,7 +199,7 @@ def stlcRows : List Row := Id.run do
 def fsubRows (dialect : FSub.Dialect) : List Row := Id.run do
   let g : Gens FSub.Family (Option FSub.Term) := ⟨FSub.term, FSub.term, FSub.term, FSub.term⟩
   let mut rows := []
-  for family in [FSub.Family.naive, .bespoke] do
+  for family in [FSub.Family.naive, .bespoke, .binders] do
     for (mutantName, propertyName) in FSub.tasks do
       let some property := FSub.property? propertyName | continue
       let some mutant := FSub.Mutant.ofName mutantName | continue
@@ -252,6 +252,9 @@ def benchAll (n : Nat) : IO Unit := do
     bench s!"rbt/{family.name}" rbt (family, [.tree, .key, .key, .val]) n
   for family in [STLC.Family.naive, .bespoke] do
     bench s!"stlc/{family.name}" stlc family n
+  let fsub : Gens FSub.Family (Option FSub.Term) := ⟨FSub.term, FSub.term, FSub.term, FSub.term⟩
+  for family in [FSub.Family.naive, .bespoke, .binders] do
+    bench s!"fsub/{family.name}" fsub family n
 
 /-- `basalt-etna-suite WORKLOAD TRIALS BUDGET [FAMILY]`, or `bench [CALLS]`: one TSV row per task, family and search. -/
 def main (args : List String) : IO UInt32 := do

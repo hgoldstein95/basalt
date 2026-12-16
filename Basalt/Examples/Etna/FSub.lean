@@ -4,7 +4,8 @@ import Basalt.Structured.HostElab
 which are one calculus (bounded quantification over `Top`) with the same 18 mutants and two
 preservation properties, differing in two details of the type checker (`Dialect`). Etna ships no
 witnesses for either. Generators: a naive one after the Haskell `QuickIndex` strategy, and the
-Rocq workload's type-directed `gSized`. -/
+Rocq workload's type-directed `gSized`, and that generator
+letting applications appear under binders. -/
 
 namespace Basalt.Examples.Etna.FSub
 open Basalt.Structured
@@ -422,12 +423,47 @@ def exactTerm [HostArrow G LeanFn] [HostSizedRecursion G] : G (Nat × Env × Typ
                 let body ← host_call(exactTerm0, (Env.ebound goal.2.1 goal.2.2.left, goal.2.2.right))
                 return body.map (Term.tabs goal.2.2.left)
 
+/-- `exactTerm` with its introduction case recursing into itself rather than into `exactTerm0`.
+`exactTerm` builds applications only outside every binder, so each redex it makes is closed and the
+mutants that mishandle a free variable (in shifting, or past the substituted index) never fire. -/
+def bindersTerm [HostArrow G LeanFn] [HostSizedRecursion G] : G (Nat × Env × Typ) (Option Term) :=
+  host_generator[G] rec self goal with (goal.1 + 1, exactTerm0Of) => do
+    if goal.1 == 0 then
+      host_call(exactTerm0Of, goal)
+    else
+      let intro := goal.2.2.isArr || goal.2.2.isAll
+      let tag ← choose (if intro then 4 else 3)
+      if tag == 0 then
+        host_call(exactTerm0Of, goal)
+      else
+        if tag == 1 then
+          let argument ← host_call(exactTyp, (goal.1 - 1, goal.2.1))
+          let pair ← host_both(self (goal.1 - 1, goal.2.1, Typ.arr argument goal.2.2),
+            self (goal.1 - 1, goal.2.1, argument))
+          return both pair.1 pair.2
+        else
+          if tag == 2 then
+            let argument ← host_call(exactTyp, (goal.1 - 1, goal.2.1))
+            let fn ← self (goal.1 - 1, goal.2.1, Typ.all argument (tshift correct 0 goal.2.2))
+            return fn.map (Term.tapp · argument)
+          else
+            if tag == 3 then
+              let fn ← self (goal.1 - 1, goal.2.1, Typ.all Typ.top (tshift correct 0 goal.2.2))
+              return fn.map (Term.tapp · Typ.top)
+            else
+              if goal.2.2.isArr then
+                let body ← self (goal.1 - 1, Env.evar goal.2.1 goal.2.2.left, goal.2.2.right)
+                return body.map (Term.abs goal.2.2.left)
+              else
+                let body ← self (goal.1 - 1, Env.ebound goal.2.1 goal.2.2.left, goal.2.2.right)
+                return body.map (Term.tabs goal.2.2.left)
+
 inductive Family where
-  | naive | bespoke
+  | naive | bespoke | binders
   deriving BEq, Repr, Inhabited
 
 def Family.name : Family → String
-  | .naive => "naive" | .bespoke => "bespoke"
+  | .naive => "naive" | .bespoke => "bespoke" | .binders => "binders"
 
 def term [HostArrow G LeanFn] [HostSizedRecursion G] : G Family (Option Term) :=
   host_generator[G] fun family => do
@@ -436,6 +472,9 @@ def term [HostArrow G LeanFn] [HostSizedRecursion G] : G Family (Option Term) :=
       return some t
     else
       let type ← host_call(exactTyp, (5, Env.empty))
-      host_call(exactTerm, (5, Env.empty, type))
+      if family == .bespoke then
+        host_call(exactTerm, (5, Env.empty, type))
+      else
+        host_call(bindersTerm, (5, Env.empty, type))
 
 end Basalt.Examples.Etna.FSub
