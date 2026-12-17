@@ -34,14 +34,20 @@ Build only what you need; a full fuzz build is heavy.
 
 ```sh
 lake build basalt-etna-suite BasaltTest.EtnaFSub
-.lake/build/bin/basalt-etna-suite fsub 20 10000 naive   # WORKLOAD TRIALS BUDGET [FAMILY]
-.lake/build/bin/basalt-etna-suite bench                 # cost per call of each interpretation
+.lake/build/bin/basalt-etna-suite fsub 20 10000 naive          # WORKLOAD TRIALS BUDGET [FAMILY] [SEARCH,…]
+.lake/build/bin/basalt-etna-suite fsub 10 250ms binders sample,contour+fresh
+.lake/build/bin/basalt-etna-suite diversity fsub 3 10000 binders shift_var_no_incr
+.lake/build/bin/basalt-etna-suite bench                        # cost per call of each interpretation
 ```
 
-Running the suite with no arguments lists the workloads. Output is TSV, one row per task, family
-and search: `solved` is the number of trials that found the bug within `BUDGET` calls, and `calls`
-lists each trial's calls to the first failure (`BUDGET` when it found none). The searches are
-defined in `huntOn`.
+Running the suite with no arguments lists the workloads. `BUDGET` is a number of calls or, as
+`Nms`, a time per trial, which charges each search for its cost per call. Output is TSV, one row per
+task, family and search: `solved` is the number of trials that found the bug within the budget,
+`calls` lists each trial's calls to the first failure (or all its calls when it found none), and
+`micros` the time to it (or the whole trial). The searches are defined in `withSpace`; any of them
+with `+fresh` appended spends half its calls on fresh samples instead of edits. `diversity` runs
+each search for its whole budget without stopping and reports how many distinct inputs and keys it
+saw, its final corpus, and how many of its calls failed.
 
 To sample a generator by hand, run it at `IO` from a scratch file under `lake lean`, as the
 `BasaltTest/Etna*.lean` files do.

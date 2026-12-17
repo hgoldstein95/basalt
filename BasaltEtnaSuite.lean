@@ -33,17 +33,47 @@ structure Space (I R α : Type) where
   /-- An edit of `parent`, whose run is given, fixed by the seed. -/
   edit : I → R → UInt64 → Option I
 
-/-- Calls until `fails`, within `budget`, keeping inputs that pass `valid` and are new. -/
-def hunt [Hashable α] (space : Space I R α) (fails valid : α → Bool) (trial budget : Nat) :
-    Option Nat := Id.run do
+/-- When a trial ends: after `calls` calls, or once `nanos` have passed. -/
+structure Limit where
+  calls : Nat
+  nanos : Option Nat := none
+
+/-- What one trial of a search did: the call that first failed and the nanoseconds to it, if any,
+and over the calls it made, the distinct values and distinct `key`s it saw, its final corpus, and
+its failures. -/
+structure Visit where
+  found : Option Nat
+  nanos : Option Nat
+  calls : Nat
+  elapsed : Nat
+  distinct : Nat
+  keys : Nat
+  corpus : Nat
+  failures : Nat
+
+/-- Calls within `limit`, keeping inputs that pass `valid` and are new; with `stop`, until the
+first that `fails`. -/
+def visit [Hashable α] (space : Space I R α) (fails valid : α → Bool) (key : α → UInt64)
+    (stop : Bool) (trial : Nat) (limit : Limit) : IO Visit := do
+  let started ← IO.monoNanosNow
   let seed0 := ArrowFuzz.mix64 (trial.toUInt64 * 0x9e37 + 11)
   let start := space.start seed0
-  let some first := space.run start | return none
-  if fails (space.value first) then return some 1
+  let some first := space.run start | return ⟨none, none, 1, (← IO.monoNanosNow) - started, 0, 0, 0, 0⟩
+  let mut found := none
+  let mut nanos := none
+  let mut failures := 0
+  let mut calls := 1
+  if fails (space.value first) then
+    found := some 1; nanos := some ((← IO.monoNanosNow) - started); failures := 1
+    if stop then return ⟨found, nanos, 1, nanos.getD 0, 1, 1, 1, 1⟩
   let mut corpus : Array (I × R) := #[(start, first)]
   let mut seen : Std.HashSet UInt64 := {hash (space.value first)}
+  let mut keys : Std.HashSet UInt64 := {key (space.value first)}
   let mut rng := SplitMix.ofSeed seed0
-  for call in [1:budget] do
+  for call in [1:limit.calls] do
+    if let some most := limit.nanos then
+      if (← IO.monoNanosNow) - started > most then break
+    calls := call + 1
     let (pick, next) := rng.nextUInt64
     let (seed, next) := next.nextUInt64
     rng := next
@@ -51,12 +81,23 @@ def hunt [Hashable α] (space : Space I R α) (fails valid : α → Bool) (trial
     let some child := space.edit input parent seed | continue
     let some run := space.run child | continue
     let value := space.value run
-    if fails value then return some (call + 1)
+    keys := keys.insert (key value)
+    if fails value then
+      failures := failures + 1
+      if found.isNone then
+        found := some (call + 1); nanos := some ((← IO.monoNanosNow) - started)
+      if stop then break
     let h := hash value
-    if valid value && !seen.contains h then
+    if !seen.contains h then
       seen := seen.insert h
-      corpus := corpus.push (child, run)
-  return none
+      if valid value then corpus := corpus.push (child, run)
+  return ⟨found, nanos, calls, (← IO.monoNanosNow) - started, seen.size, keys.size, corpus.size, failures⟩
+
+/-- Half of the calls draw a fresh input instead of editing one from the corpus. -/
+def Space.withFresh (space : Space I R α) : Space I R α :=
+  { space with edit := fun input parent seed =>
+      if ArrowFuzz.mix64 (seed ^^^ 0xf5) % 2 == 0 then some (space.start (ArrowFuzz.mix64 seed))
+      else space.edit input parent seed }
 
 section
 variable (g : Gens Req α) (request : Req)
@@ -120,38 +161,56 @@ def randomBytes (seed : UInt64) (n : Nat := 256) : ByteArray := Id.run do
     out := out.push word.toUInt8
   return out
 
-def searches : List String := ["sample", "bytes", "point", "arrow-mixed", "contour", "addrgen"]
+def searches : List String :=
+  ["sample", "bytes", "point", "arrow-mixed", "contour", "addrgen", "arrow-mixed+fresh", "contour+fresh"]
 
-/-- Calls until `fails` under `search`, for the generator `g` at `request`. -/
-def huntOn [Hashable α] (g : Gens Req α) (request : Req) (fails valid : α → Bool) (search : String)
-    (trial budget : Nat) : Option Nat :=
-  match search with
-  | "sample" => hunt (arrowSpace g request fun _ _ seed => some { root := seed }) fails (fun _ => false) trial budget
-  | "point" => hunt (arrowSpace g request fun _ parent seed => arrowOnce g request .point parent seed)
-      fails valid trial budget
+/-- The space `search` explores for the generator `g` at `request`, and the inputs it keeps,
+handed to `k`; a `+fresh` suffix makes half the calls fresh draws. -/
+def withSpace [Hashable α] (g : Gens Req α) (request : Req) (valid : α → Bool) (search : String)
+    (k : ∀ {I R : Type}, Space I R α → (α → Bool) → β) : Option β :=
+  let (base, fresh) := match search.dropSuffix? "+fresh" with
+    | some base => (base.toString, true)
+    | none => (search, false)
+  let k : ∀ {I R : Type}, Space I R α → (α → Bool) → β := fun space keep =>
+    k (if fresh then space.withFresh else space) keep
+  match base with
+  | "sample" => some <| k (arrowSpace g request fun _ _ seed => some { root := seed }) (fun _ => false)
+  | "point" => some <| k (arrowSpace g request fun _ parent seed => arrowOnce g request .point parent seed)
+      valid
   | "arrow-mixed" =>
-    hunt (arrowSpace g request (twice g request fun choice => arrowOnce g request (mixedOp choice)))
-      fails valid trial budget
-  | "contour" => hunt (arrowSpace g request (twice g request (contourOnce g request))) fails valid trial budget
+    some <| k (arrowSpace g request (twice g request fun choice => arrowOnce g request (mixedOp choice)))
+      valid
+  | "contour" => some <| k (arrowSpace g request (twice g request (contourOnce g request))) valid
   | "bytes" =>
-    hunt { start := (randomBytes ·), run := fun bytes => ((g.bytes request).run ⟨bytes, 0⟩).map (·.1),
-           value := id, edit := fun bytes _ seed => some (overwrite bytes seed) } fails valid trial budget
+    let space : Space ByteArray α α :=
+      { start := (randomBytes ·), run := fun bytes => ((g.bytes request).run ⟨bytes, 0⟩).map (·.1),
+        value := id, edit := fun bytes _ seed => some (overwrite bytes seed) }
+    some (k space valid)
   | "addrgen" =>
     let run := fun input => Basalt.Fuzz.Addressed.run (g.addr request) input hints
-    hunt { start := fun seed => { root := seed }, run, value := (·.value),
+    let space : Space Basalt.Fuzz.Addressed.Input (Basalt.Fuzz.Addressed.Run α) α :=
+      { start := fun seed => { root := seed }, run, value := (·.value),
            edit := fun _ parent seed =>
              let (op, again, rng) := Basalt.Fuzz.Addressed.Operator.mixedWithCopy seed
              let donor := if op == .splice then run { root := ArrowFuzz.mix64 (seed ^^^ 0xd0) } else none
              (Basalt.Fuzz.Addressed.edit op parent rng again donor).orElse fun _ =>
-               Basalt.Fuzz.Addressed.edit .reroll parent rng } fails valid trial budget
+               Basalt.Fuzz.Addressed.edit .reroll parent rng }
+    some (k space valid)
   | _ => none
+
+/-- One trial of `search` for the generator `g` at `request`. -/
+def visitOn [Hashable α] (g : Gens Req α) (request : Req) (fails valid : α → Bool) (key : α → UInt64)
+    (search : String) (stop : Bool) (trial : Nat) (limit : Limit) : IO Visit :=
+  (withSpace g request valid search fun space keep => visit space fails keep key stop trial limit).getD
+    (pure ⟨none, none, 0, 0, 0, 0, 0, 0⟩)
 
 /-- One row of the table: a workload's task for one generator family, hunted by `search`. -/
 structure Row where
   family : String
   mutant : String
   property : String
-  hunt : (search : String) → (trial budget : Nat) → Option Nat
+  /-- One trial of `search`, keyed by what the workload counts as a different input. -/
+  visit : (search : String) → (stop : Bool) → (trial : Nat) → Limit → IO Visit
 
 def bstRows : List Row := Id.run do
   let g : Gens (BST.Family × List BST.Kind) BST.Args := ⟨BST.args, BST.args, BST.args, BST.args⟩
@@ -163,7 +222,7 @@ def bstRows : List Row := Id.run do
       let fails := fun a => property.holds mutant a == some false
       let valid := fun a => (property.holds .base a).isSome
       let row : Row := { family := family.name, mutant := task.mutant, property := task.property,
-                         hunt := huntOn g (family, property.signature) fails valid }
+                         visit := visitOn g (family, property.signature) fails valid hash }
       rows := rows ++ [row]
   return rows
 
@@ -177,7 +236,7 @@ def rbtRows : List Row := Id.run do
       let fails := fun a => property.holds mutant a == some false
       let valid := fun a => (property.holds .base a).isSome
       let row : Row := { family := family.name, mutant := task.mutant, property := task.property,
-                         hunt := huntOn g (family, property.signature) fails valid }
+                         visit := visitOn g (family, property.signature) fails valid hash }
       rows := rows ++ [row]
   return rows
 
@@ -191,13 +250,14 @@ def stlcRows : List Row := Id.run do
       let fails := fun e => property.holds mutant e == some false
       let valid := fun e => (property.holds .base e).isSome
       let row : Row := { family := family.name, mutant := mutantName, property := propertyName,
-                         hunt := huntOn g family fails valid }
+                         visit := visitOn g family fails valid hash }
       rows := rows ++ [row]
   return rows
 
 /-- System F<: under one checker: Etna's `fsub` workload is the Haskell one, `systemf` the Rocq. -/
 def fsubRows (dialect : FSub.Dialect) : List Row := Id.run do
   let g : Gens FSub.Family (Option FSub.Term) := ⟨FSub.term, FSub.term, FSub.term, FSub.term⟩
+  let key := fun (t : Option FSub.Term) => hash (t.bind (FSub.getTyp FSub.correct 40 .empty))
   let mut rows := []
   for family in [FSub.Family.naive, .bespoke, .binders] do
     for (mutantName, propertyName) in FSub.tasks do
@@ -206,7 +266,7 @@ def fsubRows (dialect : FSub.Dialect) : List Row := Id.run do
       let fails := fun t => (t.bind (property.holds { dialect, mutant })) == some false
       let valid := fun t => (t.bind (property.holds { dialect })).isSome
       let row : Row := { family := family.name, mutant := mutantName, property := propertyName,
-                         hunt := huntOn g family fails valid }
+                         visit := visitOn g family fails valid key }
       rows := rows ++ [row]
   return rows
 
@@ -256,23 +316,52 @@ def benchAll (n : Nat) : IO Unit := do
   for family in [FSub.Family.naive, .bespoke, .binders] do
     bench s!"fsub/{family.name}" fsub family n
 
-/-- `basalt-etna-suite WORKLOAD TRIALS BUDGET [FAMILY]`, or `bench [CALLS]`: one TSV row per task, family and search. -/
+/-- `diversity WORKLOAD TRIALS BUDGET [FAMILY] [MUTANT]`: each search run for the whole budget
+without stopping, averaged over trials. `keys` counts distinct inputs by the workload's key (for
+System F<:, a term's type). -/
+def diversity (args : List String) : IO Unit := do
+  let some (workload, rows) := workloads.find? (·.1 == args.getD 0 "")
+    | IO.eprintln s!"workloads: {workloads.map (·.1)}"
+  let trials := (args.getD 1 "3").toNat?.getD 3
+  let budget := (args.getD 2 "10000").toNat?.getD 10000
+  let family := args.getD 3 "all"
+  let mutant := args.getD 4 "all"
+  IO.println "workload\tfamily\tmutant\tproperty\tsearch\tdistinct\tkeys\tcorpus\tfailures"
+  for row in rows do
+    unless (family == "all" || family == row.family) && (mutant == "all" || mutant == row.mutant) do
+      continue
+    for search in searches do
+      let visits ← (List.range trials).mapM fun trial => row.visit search false trial { calls := budget }
+      let mean := fun (f : Visit → Nat) => (visits.map f).sum / trials
+      IO.println s!"{workload}\t{row.family}\t{row.mutant}\t{row.property}\t{search}\t{mean (·.distinct)}\t{mean (·.keys)}\t{mean (·.corpus)}\t{mean (·.failures)}"
+      (← IO.getStdout).flush
+
+/-- `basalt-etna-suite WORKLOAD TRIALS BUDGET [FAMILY] [SEARCH,…]`, where `BUDGET` is calls or `Nms`, or `bench [CALLS]`: one TSV row per task, family and search. -/
 def main (args : List String) : IO UInt32 := do
   if args.head? == some "bench" then
     benchAll ((args.getD 1 "20000").toNat?.getD 20000); return 0
+  if args.head? == some "diversity" then
+    diversity (args.drop 1); return 0
   let some (workload, rows) := workloads.find? (·.1 == args.getD 0 "")
     | IO.eprintln s!"workloads: {workloads.map (·.1)}"; return 1
   let trials := (args.getD 1 "10").toNat?.getD 10
-  let budget := (args.getD 2 "10000").toNat?.getD 10000
+  let budgetArg := args.getD 2 "10000"
+  let limit : Limit := match budgetArg.dropSuffix? "ms" with
+    | some ms => { calls := 1000000000, nanos := some (ms.toString.toNat?.getD 100 * 1000000) }
+    | none => { calls := budgetArg.toNat?.getD 10000 }
   let family := args.getD 3 "all"
-  IO.println "workload\tfamily\tmutant\tproperty\tsearch\tsolved\tcalls"
+  let chosen := match args[4]? with
+    | some list => list.splitOn ","
+    | none => searches
+  IO.println "workload\tfamily\tmutant\tproperty\tsearch\tsolved\tcalls\tmicros"
   for row in rows do
     unless family == "all" || family == row.family do continue
-    for search in searches do
-      let results := (List.range trials).map fun trial => row.hunt search trial budget
-      let calls := results.map (·.getD budget)
-      let solved := results.filter Option.isSome |>.length
-      IO.println s!"{workload}\t{row.family}\t{row.mutant}\t{row.property}\t{search}\t{solved}\t{calls}"
+    for search in chosen do
+      let visits ← (List.range trials).mapM fun trial => row.visit search true trial limit
+      let calls := visits.map fun v => v.found.getD v.calls
+      let micros := visits.map fun v => v.nanos.getD v.elapsed / 1000
+      let solved := visits.filter (·.found.isSome) |>.length
+      IO.println s!"{workload}\t{row.family}\t{row.mutant}\t{row.property}\t{search}\t{solved}\t{calls}\t{micros}"
       (← IO.getStdout).flush
   return 0
 
