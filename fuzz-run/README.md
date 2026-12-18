@@ -93,13 +93,15 @@ because libFuzzer's driver is not re-entrant.
 Lean's default backend emits one C file per module under `.lake/build/ir/`, and SanitizerCoverage is
 a compile-time flag on that C. **Lake owns the closure and the scope.** `basalt-fuzz` is an ordinary
 `lean_exe`, so Lake derives the link closure from imports; the instrumentation scope is
-`-fsanitize=fuzzer-no-link` in the `moreLeancArgs` of the `Basalt` and `BasaltFuzz` libraries and of
-the executable root (`fuzzLeancArgs` in `lakefile.lean`). It is on only under `lake -R -Kfuzz=1`,
+`-fsanitize=fuzzer-no-link` in the `moreLeancArgs` of the `BasaltFuzz` library and of the executable
+root (`fuzzLeancArgs` in `lakefile.lean`), less the generator code `fuzz-run/ignorelist.lean` finds.
+`Basalt` is compiled at the same optimization level but uninstrumented: its code is the generators'
+and the interpretation's, never a target's. It is on only under `lake -R -Kfuzz=1`,
 which `build.sh` passes, or in a dependent that requires Basalt with the `fuzz` option: Lake
 compiles a library's C with that library's flags for any executable that links it, so an
-always-instrumented `Basalt` would break the link of every downstream executable (none of them
-supplies the libFuzzer runtime). That is every first-party object in the closure and nothing else:
-the Lean runtime and stdlib are linked uninstrumented, and so are Plausible's `Gen`/`Random` and
+always-instrumented library would break the link of every other executable that links it (none of
+them supplies the libFuzzer runtime). That is every target object in the closure and nothing else:
+`Basalt`, the Lean runtime and stdlib are linked uninstrumented, and so are Plausible's `Gen`/`Random` and
 SplitMix, which are the `--backend=plausible`/`io` PRNGs rather than code under test (coverage over a
 PRNG's mixing steps is noise in the feedback). Partial coverage still guides libFuzzer. A fuzz build
 of Basalt lives in `.lake/build-fuzz`, so it and an ordinary build never overwrite each other's
@@ -109,48 +111,42 @@ The live generator code is not in the module a reader would look in, which is wh
 *library* setting rather than a per-module one. A generator is polymorphic in its monad, so the copy
 that actually runs is a specialization emitted into the module that instantiates it — for every
 property here, the one holding the registry, `BasaltFuzzMain`. The generic copies left behind in
-`Basalt/Combinators.lean` are dead. Instrumenting `BasaltFuzz.+` and the root therefore already
-captures the live per-property code; what the `Basalt` library adds is the plumbing those
-specializations *call into* — `Basalt/Fuzz/`'s buffer reads, `Combinators.lean`'s loop bodies — which
-is what tells libFuzzer that a generator got one iteration further.
+`Basalt/Combinators.lean` are dead. Instrumenting `BasaltFuzz.+` and the root therefore captures the
+live per-property code, generators' specializations included, which is why those are left out by
+name ([below](#keeping-generator-code-out-of-the-signal)).
 
 `build.sh` supplies what Lake's declarative config cannot — this platform's libFuzzer runtime, its C++
 runtime, the compiled C bridge, and three post-link assertions. Each assertion guards a property
 whose violation leaves a *working* fuzzer that searches badly rather than a build error: no Mathlib in
 Lake's link response file, the instrumentation scope in both directions (every first-party object in
-that response file references `__sanitizer_cov_8bit_counters_init`, or with an [ignore
-list](#keeping-generator-code-out-of-the-signal) defines only listed functions; no dependency object
-does), and
+that response file outside `Basalt` references `__sanitizer_cov_8bit_counters_init`, or with an [ignore
+list](#keeping-generator-code-out-of-the-signal) defines only listed functions; no `Basalt` or
+dependency object does), and
 `LLVMFuzzerCustomMutator` still exported past `-Wl,-dead_strip`. The response file read is Lake's own,
 so the scope check covers exactly what was linked: `.lake/build-fuzz/ir/` additionally holds objects
 left behind by renamed modules, which enter no link and whose flags say nothing.
 
 ### What the instrumentation scope buys
 
-Instrumenting the `Basalt` library costs 25% throughput (137k runs/s against 181k on `bst-gen`) and is
-kept because two of the three length benchmarks lose decisively without it. Both binaries built from
-one source tree, trials interleaved between the arms so drift cannot land on one of them,
-`-len_control=0 -max_len=65536`, macOS arm64 (M-series):
+Leaving `Basalt` uninstrumented and the generators' specializations out
+([below](#keeping-generator-code-out-of-the-signal)) doubles throughput (3M runs of `bst-gen` in 16 s
+against 30 s) and leaves libFuzzer rewarding only what a property reaches. Against a build with
+`Basalt` instrumented, built from one source tree, trials interleaved between the arms and paired by
+seed, `-len_control=0 -max_len=65536`, Linux x86_64:
 
-| cell | budget | full scope | `Basalt` uninstrumented | |
+| cell | budget | `Basalt` instrumented | uninstrumented | uninstrumented, `long-n` marking its positions |
 |---|---|---|---|---|
-| `long-16` | 3,000 runs | **39.7%** ±2.0 | 25.8% ±1.8 | z = +5.1, p = 3e-7 |
-| `long-32` | 30,000 | 17.3% ±1.5 | 18.5% ±1.6 | z = −0.5, p = 0.60 |
-| `long-32` | 100,000 | 34.0% ±2.4 | 36.0% ±2.4 | z = −0.6, p = 0.55 |
-| `long-64` | 120,000 | **25.0%** ±2.5 | 9.3% ±1.7 | z = +5.1, p = 4e-7 |
-| `chain-2`/`-3`/`-4` pooled | 1,000 | 51.0% ±2.0 | 53.8% ±2.0 | z = −1.0, p = 0.33 |
+| `long-16` | 3,000 runs | 71.2% ±1.8 | 67.2% ±1.9 | 70.7% ±1.9 |
+| `long-32` | 30,000 | 95.8% ±0.8 | 84.8% ±1.5 | **100%** |
+| `long-64` | 120,000 | 90.0% ±1.7 | 67.0% ±2.7 | **100%** |
+| `chain-2`/`-3`/`-4` pooled | 500–1,200 | 42.9% ±1.2 | **46.6%** ±1.2 | 45.3% ±1.2 |
 
-600 trials per arm, except 300 for `long-64` and 400 for `long-32` at 100,000. Counters: 11,860 with
-the full scope against 4,493 without.
-
-`chain-n` comes out even, as its construction predicts — its guards are in `BasaltFuzz/Staged.lean`,
-instrumented either way — and that is also the control that says the `long-16`/`long-64` gaps are the
-scope rather than some other difference between the two builds. `long-32` is a dead heat at two
-budgets, so the effect is not monotone in the required length. Read the decisive rows, not a pattern
-across them: a *null* control (the same binary under two paths, `long-32` at 30,000 runs: 18.3%
-against 16.0%, z = +1.1) puts one cell's pass-to-pass spread near 1 SE, which is enough for a single
-pass at a single budget to invent a 2-SE effect.
-
+600 trials per arm, except 300 for `long-64`. `chain-n`, whose guards are its own, gains (z = −2.2,
+p = 0.02). `long-n` lost (`long-64`: z = +6.9) while its progress — one more element — was visible
+only in the generator's loop, which this scope takes away; a property's progress has to be in the
+property, and `long-n` now passes a branch of its own at each position (`Staged.reach`), after which
+it is found more often than before (`long-64`: z = −5.6). Its medians are now 2.9k, 10.5k and 23.7k
+runs, so the tables below measure `long-64` at 24,000.
 **The link closure must stay Mathlib-free.** A `#eval` runs generators in the interpreter, but a
 compiled executable links the native code of its entire import closure, and importing the `Basalt`
 umbrella reaches Mathlib through `Basalt.SPMF.Basic` — 1440 modules, against the dozen-odd
@@ -176,29 +172,42 @@ all: the sancov compile and the native link happen only when `basalt-fuzz` is re
 ### Keeping generator code out of the signal
 
 libFuzzer keeps an input when it reaches a feature no earlier input did, anywhere in the instrumented
-code, and that code includes the generators (the scope above). Where the generator's own progress is
-the thing to reward, as in `long-n`, that is the point. Where the generator is large next to the code
-under test, it is noise: the fuzzer keeps, and spends its mutations on, inputs that are new only in how
+code, and a target's instrumented code would include the generators' specializations (the scope
+above). That is noise: the fuzzer keeps, and spends its mutations on, inputs that are new only in how
 the generator ran. Measured on an external target, a Cedar property drawing from generators that
 Specimen derives (validator soundness over a fixed schema, 10 minutes × 5 trials, Linux x86_64):
 excluding the generators took the counters from 766,876 to 84,288, fuzzing's throughput up 2.8×, and
 fuzzing's Cedar coverage relative to random from −167 edges to +123.
 
-`FUZZ_SANCOV_IGNORELIST=<file> fuzz-run/build.sh` leaves the functions the file names uninstrumented.
-The file is clang's SanitizerCoverage ignore list, restricted to `fun:` entries with `*` as the only wildcard (so that `build.sh`'s check reads it exactly as clang does). The exclusion is by
-function name because a generator's live code is a specialization in the module that instantiates it
-(above), and a specialization keeps the generator's name first (`<generator>___at___<site>`). It also
-drops `trace-cmp` in those functions, so their comparisons stay out of [`--cmp`](#planting-compared-values)'s
-table. Basalt's own libraries pass the list to clang (`ignorelistArgs`, `lakefile.lean`); a downstream
-package's lakefile appends `-fsanitize-coverage-ignorelist=$FUZZ_SANCOV_IGNORELIST` to its own fuzz
-flags. `build.sh` compiles from a copy named by the list's contents, since Lake's trace records the
-flag and not the file. Its scope check then accepts an uninstrumented first-party object only if every
-function it defines is on the list, and a list that matches no first-party function is an error.
+`fuzz-run/build.sh` therefore always leaves out the generator code `fuzz-run/ignorelist.lean` lists.
+It reads the compiled declarations of the executable's root module and everything it imports, and
+lists, by exact symbol, each function that is
+- a generator's own code, a generator being a definition that binds `[Gen g]` or `[RandomChoice g]`
+  and returns something built on `g` other than a property (`PropM g α`), or an instance of a class
+  whose fields are all generators (Specimen's `BacktrackGenFor`);
+- a specialization of a generator or of any `Basalt` declaration (`<f>___at___<site>`), or a copy of
+  a function specialized for use in one;
+- reached from those and not from `main` (or an `@[export]`) without passing through them: code only
+  generators run, such as the checkers Specimen derives for them.
 
-Basalt's own runtime is one more such choice: a downstream package that requires Basalt without the
-`fuzz` option links it uninstrumented. On the Cedar target above, instrumenting Basalt's runtime as
-well made no measurable difference (+149 edges against +123); on `long-n` it is what the table above
-measures.
+The list is generated on each build, so it follows the code; `fuzz-run/obj/ignored.txt` lists what a
+build left out, and `FUZZ_SANCOV_IGNORELIST=<file>` adds to it. Both are clang's SanitizerCoverage
+ignore list, restricted to `fun:` entries with `*` as the only wildcard (so that `build.sh`'s check
+reads them exactly as clang does). The exclusion is by function because a generator's live code is a
+specialization in the module that instantiates it (above). It also drops `trace-cmp` in those
+functions, so their comparisons stay out of [`--cmp`](#planting-compared-values)'s table. Basalt's own
+libraries pass the list to clang (`ignorelistArgs`, `lakefile.lean`); a downstream package's lakefile
+appends `-fsanitize-coverage-ignorelist=$FUZZ_SANCOV_IGNORELIST` to its own fuzz flags. `build.sh`
+compiles from a copy named by the list's contents, since Lake's trace records the flag and not the
+file. Its scope check then accepts an uninstrumented first-party object only if every function it
+defines is on the list, and a caller's list that matches no first-party function is an error.
+
+On `basalt-fuzz` the list leaves out the 64 functions the measurements above were taken with, plus
+nine they left instrumented: `check` and `assume` specialized into two `BuggyBST` properties and a
+constant only `genBST` uses — none in `Staged`, whose benchmarks those are.
+
+Basalt's own code is never instrumented, as the root or as a dependency; on the Cedar target above,
+instrumenting it made no measurable difference (+149 edges against +123).
 
 ## Build
 
@@ -363,18 +372,19 @@ per cell, `-len_control=0 -max_len=65536`, Amazon Linux 2023 x86_64:
 
 | property | budget | off | `--truncate` |
 |---|---|---|---|
-| `chain-2` | 500 runs | 27.7% ±2.6 | **40.0%** ±2.8 |
-| `chain-3` | 1,000 | 42.7% ±2.9 | **61.7%** ±2.8 |
-| `chain-4` | 1,200 | 47.3% ±2.9 | **61.3%** ±2.8 |
-| `long-16` | 3,000 | **68.3%** ±2.7 | 53.7% ±2.9 |
+| `chain-2` | 500 runs | 26.3% ±2.5 | **37.3%** ±2.8 |
+| `chain-3` | 1,000 | 46.7% ±2.9 | **64.0%** ±2.8 |
+| `chain-4` | 1,200 | 50.3% ±2.9 | **72.3%** ±2.6 |
+| `long-16` | 3,000 | **70.7%** ±2.6 | 59.0% ±2.8 |
+| `long-64` | 24,000 | **51.3%** ±2.9 | 36.7% ±2.8 |
 
 On three real targets (Cedar, lean-mc and Strata; the BasaltBench repository) it made no significant
 difference to coverage or to injected faults found.
 
 **Why the buffer is not extended instead.** A run that reads past the end gets zeros that are not in
 the input, so no byte mutation reaches the positions that produced them. Materializing them before
-mutating was measured not to help — on `long-16`/`-32`/`-64`, 31.4% found against
-28.2% with it, 1,800 trials — because a zero is a stopping value for most decoders (the first branch of
+mutating was measured not to help — on `long-16`/`-32`/`-64` (before `long-n` marked its positions),
+31.4% found against 28.2% with it, 1,800 trials — because a zero is a stopping value for most decoders (the first branch of
 a `frequency`, an empty structure), so growth plants the value the generator least wants at the
 frontier, where libFuzzer's own insertion would have put a random byte; and libFuzzer cannot keep the
 extended form as the corpus entry ([Limitations](#limitations-and-future-work)).
@@ -383,15 +393,18 @@ Defining a custom mutator has two consequences libFuzzer imposes: it *replaces* 
 suite for the whole campaign (hence the `LLVMFuzzerMutate` delegation), and it makes libFuzzer drop its
 `-len_control` length ramp. Basalt keeps the ramp off and raises `-max_len` to 64 KB (`withDefaults`,
 `Basalt/Fuzz/Runner.lean`), so an input can grow as long as its generator reads; an explicit flag
-always wins. The ramp holds mutations to a few bytes until short inputs stop finding anything, which
-costs a generator whose progress is length and buys some search on `chain-n`; at the budgets of the
-table above, 300 campaigns per cell:
+always wins. The ramp holds mutations to a few bytes until short inputs stop finding anything; at the
+budgets of the table above, 300 campaigns per cell, it makes no difference:
 
 | property | budget | no ramp (the default) | `-len_control=100` |
 |---|---|---|---|
-| `chain-3` | 1,000 runs | 41.7% ±2.8 | 50.0% ±2.9 |
-| `chain-4` | 1,200 | 53.3% ±2.9 | 66.3% ±2.7 |
-| `long-16` | 3,000 | **62.3%** ±2.8 | 24.3% ±2.5 |
+| `chain-3` | 1,000 runs | 46.7% ±2.9 | 47.3% ±2.9 |
+| `chain-4` | 1,200 | 50.3% ±2.9 | 51.7% ±2.9 |
+| `long-16` | 3,000 | 70.7% ±2.6 | 73.3% ±2.6 |
+
+It cost `long-16` most of its success (62.3% against 24.3%) while that benchmark's progress was
+visible only in generator code, where a length is new coverage only once the input is long enough to
+show it.
 
 **Bound a recursive generator's depth.** Without a ramp nothing holds inputs short, and coverage
 rewards a bigger term — it reaches more hit-count features — so a generator whose recursion only the
@@ -458,9 +471,9 @@ still runs its 256 tests.
 
 | property | budget | fuzzing only | `--cmp` | `--hybrid` | `--hybrid --cmp` | `--hybrid=100` |
 |---|---|---|---|---|---|---|
-| `chain-3` | 1,000 runs | 42.0% ±2.8 | **95.3%** ±1.2 | 82.3% ±2.2 | 86.3% ±2.0 | 53.7% ±2.9 |
-| `chain-4` | 1,200 | 52.7% ±2.9 | **96.0%** ±1.1 | 74.7% ±2.5 | 77.7% ±2.4 | 59.7% ±2.8 |
-| `long-16` | 3,000 | 67.0% ±2.7 | 64.0% ±2.8 | 49.7% ±2.9 | 38.7% ±2.8 | **75.7%** ±2.5 |
+| `chain-3` | 1,000 runs | 46.7% ±2.9 | **94.7%** ±1.3 | 87.0% ±1.9 | 94.3% ±1.3 | 62.3% ±2.8 |
+| `chain-4` | 1,200 | 50.3% ±2.9 | **95.0%** ±1.3 | 83.0% ±2.2 | 89.0% ±1.8 | 67.7% ±2.7 |
+| `long-16` | 3,000 | 70.7% ±2.6 | 70.0% ±2.6 | 60.3% ±2.8 | 58.7% ±2.8 | **78.7%** ±2.4 |
 
 `chain-n`'s first guard is a uniform 1-in-256 byte, which random hits at exactly that rate while
 libFuzzer, starting from an empty input, must first insert a byte and get its value right: random banks
