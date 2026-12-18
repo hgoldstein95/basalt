@@ -358,8 +358,13 @@ under_test() {           # a dependency that is code under test: its lakefile ca
   for p in $FUZZ_UNDER_TEST; do case $1 in */.lake/packages/"$p"/*|*/"$p"/.lake/*) return 0 ;; esac; done
   return 1
 }
-functions() {            # the text symbols an object defines, unprefixed
-  nm --defined-only "$1" 2>/dev/null | awk '$2 ~ /^[tTwW]$/ {print $3}' | sed 's/^_//'
+functions() {            # the text symbols an object defines, as clang names them
+  # Mach-O prefixes every C symbol with `_`; ELF does not, so there a leading `_` is the name's own.
+  if [ "$UNAME" = "Darwin" ]; then
+    nm --defined-only "$1" 2>/dev/null | awk '$2 ~ /^[tTwW]$/ {print $3}' | sed 's/^_//'
+  else
+    nm --defined-only "$1" 2>/dev/null | awk '$2 ~ /^[tTwW]$/ {print $3}'
+  fi
 }
 first_party=0
 ignored_party=0
