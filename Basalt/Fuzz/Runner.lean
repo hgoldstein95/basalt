@@ -131,6 +131,12 @@ def replay (T : PropM FuzzGen Unit) (path : String) : IO Unit := do
   | Except.error .discard => IO.println s!"outcome: discard ({r.deficit bytes.size} bytes short)"
   | Except.error (.fail msg) => reportFailure msg
 
+/-- libFuzzer's `-seed=N`, when `N` is positive (`0` asks libFuzzer for a random seed): it seeds
+`io-cov`'s choices and a hybrid campaign's random rounds as it seeds libFuzzer, so that every
+backend's run is reproducible from its command line. -/
+def seedOf (argv : Array String) : Option UInt64 :=
+  (flagValue? argv "-seed=" >>= String.toNat?).bind fun n => if n == 0 then none else some n.toUInt64
+
 /-! ## Hybrid campaigns -/
 
 /-- When a hybrid campaign moves between its random and coverage-guided rounds (`fuzz-run/README.md`,
@@ -187,7 +193,9 @@ def goHybrid (T : Property) (rule : SwitchRule) (argv : Array String) (truncate 
     | .stale => "switching both ways by stale effort"
     | .fixed tests => s!"fuzzing after {tests} tests"}"
   let counters ← IO.mkRef (0, 0)
-  let gen ← IO.mkRef (← SplitMix.newIO)
+  let gen ← IO.mkRef (← match seedOf argv with
+    | some s => pure (SplitMix.ofSeed s)
+    | none => SplitMix.newIO)
   let artifactPrefix := (flagValue? argv "-artifact_prefix=").getD ""
   let finds ← IO.mkRef #[]
   let seeds := do pure ((cover (← finds.modifyGet (·, #[])).toList).toArray.map (·.bytes))
@@ -261,7 +269,8 @@ def fuzzBackend : Backend where
 /-- Random testing at `IO`, as the `io` backend does it, with each test's coverage counted the way
 `fuzz` counts it (`BASALT_COV_OUT`): the baseline a fuzzing campaign's coverage is compared
 against, in the same instrumented binary, with only the source of the choices changed. -/
-def ioCovCampaign (T : Property) (argv : Array String) : IO Unit :=
+def ioCovCampaign (T : Property) (argv : Array String) : IO Unit := do
+  if let some s := seedOf argv then ioGen.set (SplitMix.ofSeed s)
   campaign "IO (coverage counted)"
     (do covBeforeTestImpl; let o ← runProp (T IO)
         covAfterTestImpl (if o matches .error .discard then 1 else 0); pure o)
