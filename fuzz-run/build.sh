@@ -75,10 +75,11 @@ FUZZ_ROOT=${FUZZ_ROOT:-$FUZZ_EXE}
 trap 'lake -R env true >/dev/null 2>&1 || true' EXIT   # see `lake build` below
 echo "== generator ignore list (from $FUZZ_ROOT) =="
 lake -R -Kfuzz=1 build "+$FUZZ_ROOT" > "$OUT/ignorelist.log" 2>&1 || {
-  tail -20 "$OUT/ignorelist.log" >&2; die "lake build +$FUZZ_ROOT FAILED"; }
+  tail -n 20 "$OUT/ignorelist.log" >&2; die "lake build +$FUZZ_ROOT FAILED"; }
 lake -R -Kfuzz=1 env lean --run "$BASALT/fuzz-run/ignorelist.lean" "$FUZZ_ROOT" \
     > "$OUT/generators.ignore" 2>> "$OUT/ignorelist.log" || {   # `lean` reports on stdout
-  tail -20 "$OUT/ignorelist.log" "$OUT/generators.ignore" >&2; die "fuzz-run/ignorelist.lean FAILED"; }
+  tail -n 20 "$OUT/ignorelist.log" >&2; tail -n 20 "$OUT/generators.ignore" >&2
+  die "fuzz-run/ignorelist.lean FAILED"; }
 
 # The caller's list, if any, is checked and added. Only `fun:` entries are accepted, since the scope
 # check below verifies by function name; and LLVM reads them as globs, in which `?`, `[...]`, `{...}`
