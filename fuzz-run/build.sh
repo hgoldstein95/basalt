@@ -21,7 +21,8 @@
 #   FUZZ_PKG       that package's root (default: this repository);
 #   FUZZ_EXE       its executable's name (default: basalt-fuzz);
 #   FUZZ_EXTRA_C   C sources of its own to link, relative to FUZZ_PKG;
-#   FUZZ_UNDER_TEST  the dependency packages that are code under test and so must be instrumented,
+#   FUZZ_UNDER_TEST  the dependency packages that are code under test and so must be instrumented
+#                  (each a package name, or a path dependency's directory, e.g. `..`),
 #                  by flags in their own lakefiles. Basalt is never one (its code is the
 #                  generators'); a package depending on it requires it with the option on, for its
 #                  `-O1` and the `nat_hook.h` path: `with NameMap.empty.insert `fuzz "1"`.
@@ -76,7 +77,24 @@ trap 'lake -R env true >/dev/null 2>&1 || true' EXIT   # see `lake build` below
 echo "== generator ignore list (from $FUZZ_ROOT) =="
 lake -R -Kfuzz=1 build "+$FUZZ_ROOT" > "$OUT/ignorelist.log" 2>&1 || {
   tail -n 20 "$OUT/ignorelist.log" >&2; die "lake build +$FUZZ_ROOT FAILED"; }
-lake -R -Kfuzz=1 env lean --run "$BASALT/fuzz-run/ignorelist.lean" "$FUZZ_ROOT" \
+# Lean's search path resolves a module by the first entry holding its root, so a root that two
+# packages share (a library's `Foo` and its client's `Foo.Client`) hides one package's modules; such
+# roots are given to `lean` as one tree of links, ahead of the rest.
+FARM="$OUT/leanpath"; rm -rf "$FARM"; mkdir -p "$FARM"
+link_tree() {            # link every file under $1 into the same place under $2, keeping existing ones
+  (cd "$1" && find . -type d) | while IFS= read -r x; do mkdir -p "$2/$x"; done
+  (cd "$1" && find . ! -type d) | while IFS= read -r x; do [ -e "$2/$x" ] || ln -s "$1/${x#./}" "$2/$x"; done
+}
+IFS=: read -r -a LPS <<< "$(lake -R -Kfuzz=1 env printenv LEAN_PATH)"
+for r in $(for d in "${LPS[@]}"; do [ -d "$d" ] && for e in "$d"/*/; do basename "$e"; done; done |
+           sort | uniq -d); do
+  for d in "${LPS[@]}"; do
+    [ -d "$d/$r" ] && link_tree "$d/$r" "$FARM/$r"
+    for f in "$d/$r".*; do [ -e "$f" ] && [ ! -e "$FARM/${f##*/}" ] && ln -s "$f" "$FARM/"; done
+  done
+done
+FARM="$FARM" lake -R -Kfuzz=1 env sh -c 'LEAN_PATH="$FARM:$LEAN_PATH" exec lean --run "$@"' lean \
+    "$BASALT/fuzz-run/ignorelist.lean" "$FUZZ_ROOT" \
     > "$OUT/generators.ignore" 2>> "$OUT/ignorelist.log" || {   # `lean` reports on stdout
   tail -n 20 "$OUT/ignorelist.log" >&2; tail -n 20 "$OUT/generators.ignore" >&2
   die "fuzz-run/ignorelist.lean FAILED"; }
@@ -360,10 +378,19 @@ fi
 # shallow `bst-buggy-*` bugs; what it loses is measured in fuzz-run/README.md, and only a staged
 # benchmark would reveal it.
 instrumented() { [ "$(nm -u "$1" 2>/dev/null | grep -c __sanitizer_cov_8bit_counters_init || true)" -gt 0 ]; }
+# An entry of FUZZ_UNDER_TEST that is a directory (relative to FUZZ_PKG, or absolute) names a path
+# dependency by where it is, whatever its directory is called; the root's own objects stay first-party.
+UNDER_TEST_DIRS=()
+for p in $FUZZ_UNDER_TEST; do
+  case $p in /*) d=$p ;; *) d=$ROOT/$p ;; esac
+  [ -d "$d" ] && UNDER_TEST_DIRS+=("$(cd "$d" && pwd -P)")
+done
 under_test() {           # a dependency that is code under test: its lakefile carries the coverage flags
   local p
   # A package dependency by its packages directory, a path dependency by its own directory's name.
   for p in $FUZZ_UNDER_TEST; do case $1 in */.lake/packages/"$p"/*|*/"$p"/.lake/*) return 0 ;; esac; done
+  case $1 in "$ROOT"/*) return 1 ;; esac
+  for p in "${UNDER_TEST_DIRS[@]}"; do case $1 in "$p"/*) return 0 ;; esac; done
   return 1
 }
 functions() {            # the text symbols an object defines, as clang names them
