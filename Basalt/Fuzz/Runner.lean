@@ -272,6 +272,8 @@ def fuzzBackend : Backend where
     if !f.bad.isEmpty then
       usageError s!"malformed: {f.bad.toList}; --truncate, --cmp and --no-literals take no value, \
         --no-literals needs --cmp, --hybrid nothing or a number of tests from 1 to 2^64 - 1"
+    if sampleLogPath.isSome && (f.rest.any fun a => isFlag "-fork" a || isFlag "-jobs" a) then
+      usageError "BASALT_SAMPLE_OUT is one process's log: -fork and -jobs would interleave theirs"
     if let some literals := f.cmp then cmpArmImpl literals
     match f.hybrid with
     | some rule => goHybrid T rule (withDefaults f.rest) f.truncate f.cmp.isSome

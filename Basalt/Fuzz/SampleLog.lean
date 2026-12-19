@@ -24,11 +24,13 @@ public section
 
 namespace Basalt.Fuzz
 
-/-- The log, if `BASALT_SAMPLE_OUT` names a file, opened (truncated) at start-up. -/
-initialize sampleLog : Option IO.FS.Handle ← do
-  match ← IO.getEnv "BASALT_SAMPLE_OUT" with
-  | some path => return some (← IO.FS.Handle.mk path .write)
-  | none => return none
+/-- The file `BASALT_SAMPLE_OUT` names, if any. -/
+initialize sampleLogPath : Option String ← IO.getEnv "BASALT_SAMPLE_OUT"
+
+/-- The log, opened (truncated) by the first test logged, so that a process that logs nothing (a
+`measure` replay of that same file, another backend, an importing module's elaboration) leaves an
+existing log intact. -/
+initialize sampleLog : IO.Ref (Option IO.FS.Handle) ← IO.mkRef none
 
 /-- The monotonic clock at start-up, which a record's time is measured from. -/
 initialize sampleT0 : Nat ← IO.monoNanosNow
@@ -49,11 +51,16 @@ def encodeSample (index ns : Nat) (code : UInt8) (bytes : ByteArray) : ByteArray
   let head := pushLE (pushLE (pushLE .empty 4 index) 8 ns |>.push code) 4 bytes.size
   head ++ bytes
 
-/-- Append a test to the log, if there is one. -/
+/-- Append a test to the log, if there is one. Each record is flushed as it is written: libFuzzer
+leaves by `_Exit` on an interrupt, a timeout or an out-of-memory, which flushes no buffer. -/
 def logSample (code : UInt8) (bytes : ByteArray) : IO Unit := do
-  if let some h := sampleLog then
+  if let some path := sampleLogPath then
+    let h ← match ← sampleLog.get with
+      | some h => pure h
+      | none => do let h ← IO.FS.Handle.mk path .write; sampleLog.set (some h); pure h
     let i ← sampleCount.modifyGet fun n => (n + 1, n + 1)
     h.write (encodeSample i ((← IO.monoNanosNow) - sampleT0) code bytes)
+    h.flush
 
 /-- The bytes of `input` a `FuzzGen` run read, which replay it exactly: up to its cursor (the rest
 was never read), or the whole input for a capped run, whose cursor is not reported. -/
