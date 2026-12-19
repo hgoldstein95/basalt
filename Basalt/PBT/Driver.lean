@@ -47,6 +47,11 @@ def maxSecondsOf (argv : Array String) : Option Nat :=
   | some 0 => none
   | s => s
 
+/-- The seed, read from libFuzzer's `-seed=N` when `N` is positive (`0` asks libFuzzer for a random
+seed), so that a random backend's run is reproducible from the same command line as a fuzzing one. -/
+def seedOf (argv : Array String) : Option UInt64 :=
+  (flagValue? argv "-seed=" >>= String.toNat?).bind fun n => if n == 0 then none else some n.toUInt64
+
 /-- How many inputs may be discarded per requested run before the campaign gives up, read from
 `-discard_ratio=N`. QuickCheck's `maxDiscardRatio`, spelled as a flag. -/
 def discardRatioOf (argv : Array String) (default : Nat := 10) : Nat :=

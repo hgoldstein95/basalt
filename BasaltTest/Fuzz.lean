@@ -7,6 +7,7 @@ module
 
 public import Basalt.Combinators
 public import Basalt.Fuzz.Runner
+public import Basalt.Fuzz.SampleLog
 meta import Basalt.Fuzz.Runner
 public import BasaltExamples.BST
 meta import BasaltExamples.BST
@@ -325,3 +326,19 @@ private def renderCapped (r : FuzzResult) : String :=
 #guard (runOne propRedraw (bytes [])).cursor == defaultMaxLen + 1
 #guard maxLenOf #["-max_len=100"] == 100 && maxLenOf #["-max_len=0"] == defaultMaxLen &&
   maxLenOf #[] == defaultMaxLen
+
+/-! ### The sample log
+
+A log decodes to the records written, a record cut short by a killed campaign is dropped, and a
+logged buffer is the part of the input the run read, which replays it. -/
+
+private def twoRecords : ByteArray :=
+  encodeSample 1 5 0 (bytes [7]) ++ encodeSample 2 300 2 (bytes [])
+
+#guard (decodeSamples twoRecords).map (fun (i, ns, c, b) => (i, ns, c, b.toList)) ==
+  #[(1, 5, 0, [7]), (2, 300, 2, [])]
+#guard (decodeSamples (twoRecords.extract 0 (twoRecords.size - 1))).size == 1
+
+#guard (replayBytes (bytes [0, 0, 1, 9, 9]) (runOne propRedraw (bytes [0, 0, 1, 9, 9]))).toList ==
+  [0, 0, 1]
+#guard (replayBytes (bytes [0, 0]) (runOne propRedraw (bytes [0, 0]) (limit := 64))).toList == [0, 0]

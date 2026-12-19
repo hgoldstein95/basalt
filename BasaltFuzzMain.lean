@@ -7,6 +7,7 @@ module
 
 public import Basalt.Combinators
 public import Basalt.Fuzz.Literals
+public import Basalt.Fuzz.Measure
 public import Basalt.Fuzz.Runner
 public import Basalt.IO.Backend
 public import Basalt.PlausibleGen.Backend

@@ -11,8 +11,8 @@ Authors: Michael Hicks
 
    The sections, in order: libFuzzer's entry points, and helpers; the coverage counters
    (`BASALT_COV_OUT` and the `io-cov` backend); features, as libFuzzer counts them (an edge and its
-   hit-count bucket); hybrid campaigns (`--hybrid`), which alternate random *rounds* with fuzzing
-   ones and hand a random round's *finds*, the tests that reached a new feature, to libFuzzer as
+   hit-count bucket); per-test traces (`BASALT_MEASURE_OUT`, for the `measure` backend); hybrid
+   campaigns (`--hybrid`), which alternate random *rounds* with fuzzing ones and hand a random round's *finds*, the tests that reached a new feature, to libFuzzer as
    *seeds* (`Basalt/Fuzz/Cover.lean`); truncation (`--truncate`); traced draws and planting compared
    values (`--cmp`), which writes a value the program compared, a *plant*, into a *draw*'s bytes
    (the bytes one `choose` reads) of an input about to be mutated; the run report; the custom
@@ -131,6 +131,9 @@ static struct {
 /* After a test: count it, record each counter it hit for the first time, and at every 1000th test the
    elapsed time and the discards so far. The counters are the test's own, since they are cleared
    before it. */
+static void basalt_ms_test(int discard);
+static void basalt_ms_init(void);
+
 static void basalt_cov_accumulate(int discard) {
   g_cov.runs++;
   if (discard) g_cov.discards++;
@@ -153,6 +156,7 @@ static void basalt_cov_accumulate(int discard) {
     for (; i < g_cov.n; i++)
       if (c[i] && !g_cov.first[i]) g_cov.first[i] = g_cov.runs;
   }
+  basalt_ms_test(discard);
   if (g_cov.runs % 1000 == 0) {
     struct timespec t;
     clock_gettime(CLOCK_MONOTONIC, &t);
@@ -198,6 +202,7 @@ static void basalt_cov_init(void) {
   g_cov.accepted_only = acc && acc[0] && strcmp(acc, "0") != 0;
   atexit(basalt_cov_dump);
   clock_gettime(CLOCK_MONOTONIC, &g_cov.t0);
+  basalt_ms_init();
 }
 
 /* `io-cov`'s two calls around each test, in place of libFuzzer's loop (`Basalt.Fuzz.covBeforeTestImpl`
@@ -277,6 +282,101 @@ static size_t basalt_feat_mark(uint8_t *seen) {
     fresh++;
   }
   return fresh;
+}
+
+/* ---------------------------------------------------------------------------------------------
+   Per-test traces (`BASALT_MEASURE_OUT`)
+
+   For measuring a campaign's inputs rather than its verdict (`Basalt/Fuzz/Measure.lean`). A test's
+   *trace* is the set of features it hit; with `BASALT_COV_OUT` also set, each test's trace is hashed,
+   and the distinct hashes kept, so that every edge counts the tests that hit it, the accepted ones
+   among them, and the distinct traces that contain it. At exit `BASALT_MEASURE_OUT` gets
+   `<offset> <tests> <accepted tests> <traces>` per edge hit at least once, and `<file>.tests` each
+   test's `<trace hash> <discarded>`, in order.
+   --------------------------------------------------------------------------------------------- */
+
+static struct {
+  int on;
+  uint32_t *hits, *acc, *traces;     /* per counter                                             */
+  uint64_t *set; size_t set_cap, set_n;   /* distinct trace hashes, open addressing, 0 = empty  */
+  uint64_t *log; size_t log_n, log_cap;   /* per test: hash << 1 | discarded                     */
+} g_ms;
+
+static void basalt_ms_dump(void) {
+  const char *path = getenv("BASALT_MEASURE_OUT");
+  FILE *f;
+  if (!g_ms.on || !path) return;
+  if ((f = fopen(path, "w"))) {
+    for (size_t i = 0; i < g_cov.n; i++)
+      if (g_ms.hits[i])
+        fprintf(f, "%lx %u %u %u\n", (unsigned long)(__start___sancov_pcs[2 * i] - basalt_image_base()),
+                g_ms.hits[i], g_ms.acc[i], g_ms.traces[i]);
+    fclose(f);
+  }
+  char tpath[4096];
+  snprintf(tpath, sizeof tpath, "%s.tests", path);
+  if ((f = fopen(tpath, "w"))) {
+    for (size_t k = 0; k < g_ms.log_n; k++)
+      fprintf(f, "%016llx %u\n", (unsigned long long)(g_ms.log[k] >> 1), (unsigned)(g_ms.log[k] & 1));
+    fclose(f);
+  }
+}
+
+/* Called from `basalt_cov_init`, so only once `g_cov` is set up. */
+static void basalt_ms_init(void) {
+  const char *path = getenv("BASALT_MEASURE_OUT");
+  if (!path || !path[0]) return;
+  g_ms.hits = calloc(g_cov.n, sizeof *g_ms.hits);
+  g_ms.acc = calloc(g_cov.n, sizeof *g_ms.acc);
+  g_ms.traces = calloc(g_cov.n, sizeof *g_ms.traces);
+  g_ms.set_cap = 1 << 16;
+  g_ms.set = calloc(g_ms.set_cap, sizeof *g_ms.set);
+  if (!g_ms.hits || !g_ms.acc || !g_ms.traces || !g_ms.set) return;
+  g_ms.on = 1;
+  atexit(basalt_ms_dump);
+}
+
+static inline uint64_t basalt_mix(uint64_t h, uint64_t x) {
+  h ^= x + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+  return h * 0xff51afd7ed558ccdULL;
+}
+
+/* Insert `h` (nonzero); 1 if it was new. */
+static int basalt_ms_insert(uint64_t h) {
+  if (2 * (g_ms.set_n + 1) > g_ms.set_cap) {
+    size_t cap = 2 * g_ms.set_cap;
+    uint64_t *t = calloc(cap, sizeof *t);
+    if (!t) return 0;
+    for (size_t i = 0; i < g_ms.set_cap; i++)
+      if (g_ms.set[i])
+        for (size_t j = g_ms.set[i] & (cap - 1);; j = (j + 1) & (cap - 1))
+          if (!t[j]) { t[j] = g_ms.set[i]; break; }
+    free(g_ms.set);
+    g_ms.set = t; g_ms.set_cap = cap;
+  }
+  for (size_t j = h & (g_ms.set_cap - 1);; j = (j + 1) & (g_ms.set_cap - 1)) {
+    if (g_ms.set[j] == h) return 0;
+    if (!g_ms.set[j]) { g_ms.set[j] = h; g_ms.set_n++; return 1; }
+  }
+}
+
+/* After a test, from `basalt_cov_accumulate`: the counters are still the test's own. */
+static void basalt_ms_test(int discard) {
+  if (!g_ms.on) return;
+  const uint8_t *c = __start___sancov_cntrs;
+  uint64_t h = 0x84222325cbf29ce4ULL;
+  for (size_t i = 0; i < g_cov.n; i++)
+    if (c[i]) {
+      h = basalt_mix(h, ((uint64_t)i << 3) | basalt_bucket(c[i]));
+      g_ms.hits[i]++;
+      if (!discard) g_ms.acc[i]++;
+    }
+  if (!h) h = 1;
+  if (basalt_ms_insert(h))
+    for (size_t i = 0; i < g_cov.n; i++)
+      if (c[i]) g_ms.traces[i]++;
+  g_ms.log = basalt_grow_buf(g_ms.log, &g_ms.log_cap, g_ms.log_n + 1, sizeof *g_ms.log);
+  if (g_ms.log) g_ms.log[g_ms.log_n++] = (h << 1) | (discard ? 1 : 0);
 }
 
 /* ---------------------------------------------------------------------------------------------

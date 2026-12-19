@@ -237,7 +237,7 @@ seconds, once). Instrumentation itself needs nothing extra.
 ## Run
 
 ```bash
-fuzz-run/basalt-fuzz [--backend=fuzz|io|plausible|io-cov] <property> [-runs=N] [-discard_ratio=N] [libFuzzer args...]
+fuzz-run/basalt-fuzz [--backend=fuzz|io|plausible|io-cov|record|measure] <property> [-runs=N] [-discard_ratio=N] [libFuzzer args...]
 fuzz-run/basalt-fuzz <property> --truncate                 # fuzz backend only, see below
 fuzz-run/basalt-fuzz <property> --hybrid[=N]               # fuzz backend only: random first, see below
 fuzz-run/basalt-fuzz <property> --cmp [--no-literals]      # fuzz backend only: plant compared values
@@ -284,6 +284,8 @@ guided fuzzer or under a plain random sampler; `--backend=` picks the interpreta
 | `io` | `IO` | SplitMix (`ioGen`) |
 | `plausible` | `Plausible.Gen` | Plausible's `StdGen` |
 | `io-cov` | `IO` | SplitMix, as `io`, with each test's coverage counted as `fuzz` counts it: the control arm of a coverage comparison |
+| `record` | `Fuzz.RecordGen` | SplitMix, as a hybrid campaign's random rounds: random testing whose tests can be [logged](#measuring-what-a-campaign-generated) |
+| `measure` | `Fuzz.FuzzGen` | a [sample log](#measuring-what-a-campaign-generated), replayed test by test |
 
 All of them come from one registry of `Basalt.PBT.Property` and share `Basalt.PBT`'s failure contract,
 so their campaigns are directly comparable. Each backend is a `@[basalt_backend]` defined beside its
@@ -309,6 +311,28 @@ with what its accepted ones reached; libFuzzer already ignores a rejected run's 
 And `fuzz-run/coverage-report.py BINARY COV…` turns dumps into curves restricted by function name
 (`--only`), with whole ignore lists left out (`--exclude-list`): generator code can drive the fuzzer
 and still be left out of what is reported.
+
+### Measuring what a campaign generated
+
+A campaign's verdict says whether it found a bug; measuring its inputs (how many distinct ones, how
+diverse, what each covered) is a separate run, so that a bug-finding campaign pays nothing for it.
+With `BASALT_SAMPLE_OUT=<file>`, a `fuzz` campaign (any mode) or a `record` campaign appends each test
+to `<file>` as the `FuzzGen` buffer that replays it, with its number, its time since start-up in
+nanoseconds and its outcome (the format is `encodeSample`'s, in `Basalt/Fuzz/SampleLog.lean`). A
+`fuzz` test is logged as the bytes its run read, so two inputs that differ only in unread bytes log
+the same buffer. `io` and `io-cov` draw from `IO`, which has no buffer, so random testing is logged
+through `record`, which draws the same way at `RecordGen` and records its draws as a buffer.
+
+`--backend=measure <property> -log=<file>` then replays a log in this instrumented binary, one test
+at a time, so every backend's inputs are measured by the same code: it reports how many replays
+agree with the logged outcome (all of them, for the log's own property), and with
+`-describe=<out>` writes `<number> <ns> <logged code> <replayed code> <message>` per test,
+tab-separated (codes `0` pass, `1` fail, `2` discard), the message being a failure's. With
+`BASALT_COV_OUT` the replay writes the coverage dump above, and with `BASALT_MEASURE_OUT=<out>` as
+well, each test's *trace*, the set of edges it hit with their hit-count buckets as libFuzzer counts
+them: `<out>` gets `<offset> <tests> <accepted tests> <distinct traces>` per edge hit, and
+`<out>.tests` each test's `<trace hash> <discarded>`, in order, from which distinct traces, rare
+edges and their curves over tests follow.
 
 ### How fast each backend finds a bug
 
