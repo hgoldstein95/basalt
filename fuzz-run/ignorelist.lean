@@ -10,7 +10,7 @@ import Lean
 Prints, as SanitizerCoverage `fun:` entries, every compiled function of a fuzz executable that is
 generator code rather than code under test: a copy Lean specialized from a `Basalt` declaration or a
 generator, a generator's own code, and what only those call. It reads the compiled declarations
-of the modules the executable's root imports, so the list is exactly what that build compiles.
+of every package the executable's root imports, so the list is exactly what that build compiles.
 `fuzz-run/build.sh` runs it as `lake env lean --run fuzz-run/ignorelist.lean <root module>`. -/
 
 open Lean Meta
@@ -63,18 +63,14 @@ def main (args : List String) : IO UInt32 := do
     return gens)).toIO ctx { env }
   let excluded (n : Name) :=
     generators.contains n || (env.getModuleIdxFor? n).any (fromBasalt ·.toNat)
-  -- Only a module that imports Basalt, directly or not, can compile generator code; the header's
-  -- modules are in import order, so one pass marks them. Basalt's own are uninstrumented anyway.
-  let idx : Std.HashMap Name Nat := names.size.fold (fun i _ m => m.insert names[i] i) {}
-  let downstream := names.size.fold (init := Array.replicate names.size false) fun i _ d =>
-    d.set! i (fromBasalt i ||
-      env.header.moduleData[i]!.imports.any fun imp => (idx[imp.module]?.map (d[·]!)).getD false)
-  -- The compiled declarations that can hold generator code, with the prefix of their symbols: the
-  -- package of the module that emits them.
+  -- The compiled declarations of every package but Basalt (uninstrumented anyway), with the prefix
+  -- of their symbols. A helper a generator calls may live in a module that does not import Basalt.
+  -- Core has no package and cannot call into one, so it adds no path through the call graph.
   let mut decls : Array (IR.Decl × String) := #[]
   for i in [0:names.size] do
-    unless downstream[i]! && !fromBasalt i do continue
-    let pre := mkPackageSymbolPrefix (env.getModulePackageByIdx? i)
+    let some pkg := env.getModulePackageByIdx? i | continue
+    if fromBasalt i then continue
+    let pre := mkPackageSymbolPrefix (some pkg)
     for d in IR.declMapExt.getModuleIREntries env i do decls := decls.push (d, pre)
   -- What only generator code calls is generator code too (Specimen's checkers, an instance's
   -- lambdas): what generator code reaches and the entry points — `main` and what C may call — do
