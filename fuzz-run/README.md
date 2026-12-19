@@ -28,9 +28,13 @@ boundary trivial and every input exactly reproducible from its bytes.
 The extension point is the usual one: supply the component instances and `Gen FuzzGen` follows by
 `inferInstance` (`Basalt/Gen.lean`). The whole interpretation is one `RandomChoice` instance plus the
 flat order on `Option`, whose `none` is the bottom that `partial_fixpoint` needs for recursive
-generators (`Basalt.PlausibleGen`/`GenStats` use the same recipe with `Except`). There is
-deliberately no fuel and no failure case: termination is the generator's own concern, with
-libFuzzer's `-timeout`/`-rss_limit_mb` as the backstop for a genuinely divergent one.
+generators (`Basalt.PlausibleGen`/`GenStats` use the same recipe with `Except`). There is no fuel;
+the one failure case is a run that reads more than `BASALT_MAX_DEFICIT` bytes (default 4096, `0`
+for no limit) past its input's end. Past the end every draw is `0`, so a rejection loop that ends
+almost surely at `IO` (redraw until inhabited) redraws the same rejected value forever, overflows the
+stack and hangs the process, which libFuzzer's `-timeout` does not catch. Such a run stops as a
+discard, rejected to libFuzzer like any other, and is counted as `capped` in the `[basalt] runs …`
+line.
 
 Each `choose` call is a *draw*: a range `[lo, hi]`, the bytes it reads, and the *value* they decode
 to. `choose` reads the *smallest* number of bytes covering the range and reduces modulo it

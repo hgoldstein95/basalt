@@ -296,3 +296,25 @@ private def replayMismatches (n : Nat) (seed : UInt64) : Nat := Id.run do
 #guard (splitFlags #["--hybrid=18446744073709551615"]).bad.isEmpty
 #guard (splitFlags #["--hybrid=18446744073709551616"]).bad == #["--hybrid"]
 #guard (splitFlags #["--hybrid=0"]).bad == #["--hybrid"]
+
+/-! ### The deficit cap
+
+A rejection loop redraws `0` forever past the input's end; past `maxDeficit` (4096 bytes by default)
+the run stops as a discard, marked `capped`, instead of overflowing the stack. -/
+
+private def redraw : FuzzGen Nat := do
+  let x ← chooseNat 0 1
+  if x == 0 then redraw else pure x
+partial_fixpoint
+
+private def propRedraw : PropM FuzzGen Unit := forAll redraw (· == 1)
+
+private def renderCapped (r : FuzzResult) : String := s!"{render r} (capped {r.capped})"
+
+/- The loop never draws a `1` past the end: capped. -/
+/-- info: discard (capped true) -/
+#guard_msgs in #eval IO.println (renderCapped (runOne propRedraw (bytes [])))
+
+/- A `1` in the input ends the loop: a test, not capped. -/
+/-- info: pass (capped false) -/
+#guard_msgs in #eval IO.println (renderCapped (runOne propRedraw (bytes [0, 0, 1])))

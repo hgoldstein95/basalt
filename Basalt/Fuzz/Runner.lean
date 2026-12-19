@@ -60,6 +60,10 @@ against the run's input to find the draws to write into. -/
 @[extern "basalt_fuzz_note_trace"]
 opaque noteTraceImpl (trace : @& ByteArray) : BaseIO Unit
 
+/-- Count a run stopped past `maxDeficit` (`[basalt] … capped N`); it is also a discard. -/
+@[extern "basalt_fuzz_note_capped"]
+opaque noteCappedImpl : BaseIO Unit
+
 /-- Arm `--cmp` in the C bridge: plant compared operands into recorded draws, and with `literals` the
 constants offered by `cmpLiteralImpl` too (`fuzz-run/README.md`, "Planting compared values"). -/
 @[extern "basalt_cmp_arm"]
@@ -91,6 +95,7 @@ def runOneFuzz (counters : IO.Ref (Nat × Nat)) (T : PropM FuzzGen Unit) (traced
   let r := runOne T bytes traced -- run the property test
   noteCursorImpl r.cursor.toUInt64 -- the bytes it read, for `--truncate`
   if traced then noteTraceImpl r.trace
+  if r.capped then noteCappedImpl
   tally counters r.outcome fun msg runs discards =>
     reportFailure msg
       #[("input bytes", s!"{bytes.toList.map (fun b => b.toNat)}"),
@@ -128,7 +133,9 @@ def replay (T : PropM FuzzGen Unit) (path : String) : IO Unit := do
   let r := runOne T bytes
   match r.outcome with
   | Except.ok () => IO.println s!"outcome: pass ({r.deficit bytes.size} bytes short)"
-  | Except.error .discard => IO.println s!"outcome: discard ({r.deficit bytes.size} bytes short)"
+  | Except.error .discard =>
+    if r.capped then IO.println s!"outcome: discard (read past BASALT_MAX_DEFICIT = {maxDeficit} B)"
+    else IO.println s!"outcome: discard ({r.deficit bytes.size} bytes short)"
   | Except.error (.fail msg) => reportFailure msg
 
 /-- libFuzzer's `-seed=N`, when `N` is positive (`0` asks libFuzzer for a random seed): it seeds

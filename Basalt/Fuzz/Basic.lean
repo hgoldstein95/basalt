@@ -75,10 +75,22 @@ draw's bounds to `FuzzState.trace` if the run records. `raw` is returned; the va
     (raw, { s with trace := some (if range ≤ 1 then t else pushVarint (pushVarint t lo) (hi - lo)) })
   | s => readNat s (bytesFor range)
 
+/-- How far past its input's end a run may read before it stops, as a discard: `BASALT_MAX_DEFICIT`,
+default 4096 bytes, `0` for no limit. Past the end every draw is `0`, so a rejection loop that
+terminates almost surely at `IO` (redraw until inhabited) redraws the same rejected value forever
+here; it is not a tail call, so it overflows the stack, and the process then hangs, which
+libFuzzer's `-timeout` does not catch. A constant, not a share of the input: how far an accepted run
+reads past the end is the generator's (how many draws of `0` finish a value), and the cap must trip
+before the stack runs out whatever `-max_len` is. -/
+initialize maxDeficit : Nat ← do
+  return ((← IO.getEnv "BASALT_MAX_DEFICIT").bind String.toNat?).getD 4096
+
 /-- `choose` is one draw (`drawStep`): it reads `bytesFor (hi - lo + 1)` bytes, recording the draw
-under `--cmp`, and reduces them into `[lo, hi]`. Total. -/
+under `--cmp`, and reduces them into `[lo, hi]`. Total, except past `maxDeficit`, where it is the
+bottom `none` (`runOne`: a capped discard). -/
 instance : RandomChoice FuzzGen where
   choose lo hi h := do
+    if maxDeficit != 0 && (← get).cursor > (← get).buffer.size + maxDeficit then StateT.lift none
     let raw ← modifyGet (drawStep lo hi)
     have := Nat.mod_lt raw (show hi - lo + 1 > 0 by omega)
     pure (ULift.up ⟨lo + raw % (hi - lo + 1), by omega⟩)
@@ -93,6 +105,8 @@ structure FuzzResult where
   cursor : Nat
   /-- The draws' ranges, if recorded (`FuzzState.trace`). -/
   trace : ByteArray := .empty
+  /-- The run read past `maxDeficit` and was stopped; its outcome is a discard. -/
+  capped : Bool := false
   deriving Inhabited
 
 /-- How many of the bytes a run read its input of `size` bytes did not have: the zeros it read past
@@ -100,14 +114,14 @@ the end. -/
 @[expose] def FuzzResult.deficit (r : FuzzResult) (size : Nat) : Nat := r.cursor - size
 
 /-- Run a property on one input buffer — the pure core the C bridge calls per input. The `none` case
-is the `partial_fixpoint` bottom, unreachable for a productive generator; we map it to `discard` for
-totality, with nothing read to report. `traced` records the draws' ranges. -/
+is the `partial_fixpoint` bottom, which a run reaches only past `maxDeficit`; it is a discard,
+marked `capped`, with nothing read to report. `traced` records the draws' ranges. -/
 def runOne (T : PropM FuzzGen Unit) (bytes : ByteArray) (traced : Bool := false) : FuzzResult :=
   let s0 : FuzzState :=
     { buffer := bytes, cursor := 0, trace := if traced then some (.emptyWithCapacity 256) else none }
   match (runProp T).run s0 with
   | some (outcome, s) => { outcome, cursor := s.cursor, trace := s.trace.getD .empty }
-  | none              => { outcome := Except.error .discard, cursor := 0 }
+  | none              => { outcome := Except.error .discard, cursor := 0, capped := true }
 
 /-! ## Tracing agrees with `decode`
 
