@@ -93,6 +93,7 @@ for r in $(for d in "${LPS[@]}"; do [ -d "$d" ] && for e in "$d"/*/; do basename
     for f in "$d/$r".*; do [ -e "$f" ] && [ ! -e "$FARM/${f##*/}" ] && ln -s "$f" "$FARM/"; done
   done
 done
+# shellcheck disable=SC2016   # the inner `sh` expands them, after `lake env` sets LEAN_PATH
 FARM="$FARM" lake -R -Kfuzz=1 env sh -c 'LEAN_PATH="$FARM:$LEAN_PATH" exec lean --run "$@"' lean \
     "$BASALT/fuzz-run/ignorelist.lean" "$FUZZ_ROOT" \
     > "$OUT/generators.ignore" 2>> "$OUT/ignorelist.log" || {   # `lean` reports on stdout
