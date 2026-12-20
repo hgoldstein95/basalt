@@ -109,7 +109,7 @@ def runOneFuzz (counters : IO.Ref (Nat × Nat)) (T : PropM FuzzGen Unit) (traced
       #[("input bytes", s!"{bytes.toList.map (fun b => b.toNat)}"),
         ("runs", s!"{runs} ({discards} discarded)"),
         ("buffer", s!"{bytes.size} bytes, {r.deficit bytes.size} short")]
-  logSample code (replayBytes bytes r)
+  if sampleLogPath.isSome then logSample code (replayBytes bytes r)
   pure code
 
 /-- Start a fuzzing campaign for property `T`. `argv` is forwarded to libFuzzer (corpus dirs,
