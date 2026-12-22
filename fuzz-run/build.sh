@@ -391,7 +391,7 @@ under_test() {           # a dependency that is code under test: its lakefile ca
   # A package dependency by its packages directory, a path dependency by its own directory's name.
   for p in $FUZZ_UNDER_TEST; do case $1 in */.lake/packages/"$p"/*|*/"$p"/.lake/*) return 0 ;; esac; done
   case $1 in "$ROOT"/*) return 1 ;; esac
-  for p in "${UNDER_TEST_DIRS[@]}"; do case $1 in "$p"/*) return 0 ;; esac; done
+  for p in ${UNDER_TEST_DIRS[@]+"${UNDER_TEST_DIRS[@]}"}; do case $1 in "$p"/*) return 0 ;; esac; done
   return 1
 }
 functions() {            # the text symbols an object defines, as clang names them
