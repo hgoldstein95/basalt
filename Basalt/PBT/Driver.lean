@@ -64,9 +64,11 @@ def usageError (msg : String) : IO α := do
   IO.eprintln msg
   IO.Process.exit 2
 
-/-- The requested backend, or the first one as the default. -/
+/-- The requested backend, or by default the one of highest `priority`, the first among equals. -/
 def findBackend (backends : List Backend) : Option String → Option Backend
-  | none => backends.head?
+  | none => backends.foldl (fun best b => match best with
+      | some a => if b.priority > a.priority then some b else some a
+      | none => some b) none
   | some n => backends.find? (·.name == n)
 
 /-- The arguments in `args` that are Basalt flags (`--…`) `backend` does not take. -/
@@ -78,8 +80,8 @@ def strayFlags (backend : Backend) (args : List String) : List String :=
 reproduces a saved input.
 
 `backends` defaults to everything tagged `@[basalt_backend]` at the *call site*, so an executable
-offers each backend whose module it imports, with no further ceremony; the first one registered, in
-import order, is the default. -/
+offers each backend whose module it imports, with no further ceremony; the default is the one of
+highest `priority` (`findBackend`). -/
 def dispatch (exe : String) (props : List (String × Property)) (args : List String)
     (backends : List Backend := by exact registered_backends%) : IO Unit := do
   let names := String.intercalate ", " (props.map (·.1))

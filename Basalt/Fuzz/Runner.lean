@@ -267,6 +267,8 @@ which *is* a `FuzzGen` input buffer — can be replayed. -/
 def fuzzBackend : Backend where
   name := "fuzz"
   flags := ours
+  -- An executable that links libFuzzer is for fuzzing; its random backends are its baselines.
+  priority := 1
   campaign T argv := do
     let f := splitFlags argv
     if !f.bad.isEmpty then

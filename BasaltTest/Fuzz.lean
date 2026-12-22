@@ -342,3 +342,12 @@ private def twoRecords : ByteArray :=
 #guard (replayBytes (bytes [0, 0, 1, 9, 9]) (runOne propRedraw (bytes [0, 0, 1, 9, 9]))).toList ==
   [0, 0, 1]
 #guard (replayBytes (bytes [0, 0]) (runOne propRedraw (bytes [0, 0]) (limit := 64))).toList == [0, 0]
+
+/-! ### The default backend
+
+Registration follows import order, and `record` (imported through `Runner`) registers before
+`fuzz`; `fuzz` is still the default, by its `priority`. -/
+
+#guard ((registered_backends% : List Backend).map (·.name)).idxOf "record" <
+  ((registered_backends% : List Backend).map (·.name)).idxOf "fuzz"
+#guard (findBackend registered_backends% none).map (·.name) == some "fuzz"

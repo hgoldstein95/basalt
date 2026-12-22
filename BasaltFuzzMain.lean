@@ -59,10 +59,8 @@ def properties : List (String × Property) :=
     ("needle",               fun _ => Staged.propNeedle 1),
     ("needle-2",             fun _ => Staged.propNeedle 2) ]
 
-/-- `dispatch`'s default backend is the first one registered, which depends on import order. This
-executable is a fuzzer, so it moves `fuzzBackend` to the front rather than listing the backends:
-anything else tagged `@[basalt_backend]` is still offered. The targets' literals go to `--cmp`. -/
+/-- Every backend tagged `@[basalt_backend]` that this executable imports, `fuzz` the default by its
+`priority`. The targets' literals go to `--cmp`. -/
 def main (args : List String) : IO Unit := do
   for n in harvested_literals% Staged BuggyBST do cmpLiteralImpl n.toUInt64
-  let (fuzz, others) := (registered_backends% : List Backend).partition (·.name == fuzzBackend.name)
-  dispatch "basalt-fuzz" properties args (fuzz ++ others)
+  dispatch "basalt-fuzz" properties args

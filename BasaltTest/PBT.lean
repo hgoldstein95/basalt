@@ -176,6 +176,11 @@ runs           : 0 (30 discarded)
 #guard (findBackend [ioBackend, plausibleBackend] none).map (·.name) == some "io"
 #guard (findBackend [ioBackend, plausibleBackend] (some "plausible")).map (·.name) == some "plausible"
 #guard (findBackend [ioBackend, plausibleBackend] (some "fuzz")).isNone
+-- The default is the highest `priority`, wherever it is registered; the first among equals.
+#guard (findBackend [ioBackend, { plausibleBackend with priority := 1 }] none).map (·.name) ==
+  some "plausible"
+#guard (findBackend [{ ioBackend with priority := 1 }, { plausibleBackend with priority := 1 }]
+  none).map (·.name) == some "io"
 
 /- A `--` flag the backend does not take is reported, so that `--backend=io --hybrid` cannot run as a
 plain random campaign; a single-dash flag is any backend's. -/
