@@ -487,7 +487,7 @@ static struct {
   uint64_t runs;              /* tests on libFuzzer's buffer                                     */
   uint64_t random;            /* a hybrid campaign's random-round tests                         */
   uint64_t starved;           /* runs that read past the end of their buffer                    */
-  uint64_t capped;            /* runs stopped past `BASALT_MAX_DEFICIT` (`maxDeficit`), discards */
+  uint64_t capped;            /* runs stopped past their limit, `-max_len` (`FuzzState.limit`), discards */
   uint64_t max_deficit;       /* how far off `-max_len` is, if it is                            */
   uint64_t cut, cut_bytes;    /* inputs truncated, and the bytes that removed                   */
 } g_stats;
@@ -504,8 +504,9 @@ LEAN_EXPORT lean_object *basalt_fuzz_note_cursor(uint64_t cursor) {
   return lean_box(0);                               /* Unit */
 }
 
-/* Called from Lean when a run was stopped past `maxDeficit` (`Basalt/Fuzz/Basic.lean`). The run is
-   also a discard (code 2): libFuzzer rejects it like any other. */
+/* Called from Lean when a run was stopped past its limit, `-max_len` (`FuzzState.limit`,
+   `Basalt/Fuzz/Basic.lean`). The run is also a discard (code 2): libFuzzer rejects it like any
+   other. */
 LEAN_EXPORT lean_object *basalt_fuzz_note_capped(void) {
   g_stats.capped++;
   return lean_box(0);                               /* Unit */
@@ -899,7 +900,7 @@ static void basalt_fuzz_report_stats(void) {
   fprintf(stderr, ", starved %llu (max deficit %llu B)", (unsigned long long)g_stats.starved,
           (unsigned long long)g_stats.max_deficit);
   if (g_stats.capped)
-    fprintf(stderr, ", capped %llu (discarded: read past BASALT_MAX_DEFICIT)",
+    fprintf(stderr, ", capped %llu (discarded: read past -max_len)",
             (unsigned long long)g_stats.capped);
   if (g_trunc)
     fprintf(stderr, "; truncated %llu inputs, %.1f bytes each on average",
