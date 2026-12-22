@@ -189,12 +189,13 @@ static void basalt_cov_dump(void) {
   }
 }
 
-/* At the start of a campaign: if `BASALT_COV_OUT` names a file, allocate `first` and start the clock;
-   otherwise leave `first` NULL, which turns every other `basalt_cov_*` into a no-op. */
+/* At the start of a campaign: if `BASALT_COV_OUT` or `BASALT_MEASURE_OUT` names a file, allocate
+   `first` and start the clock; otherwise leave `first` NULL, which turns every other `basalt_cov_*`
+   into a no-op. Each dump is written only if its own variable is set. */
 static void basalt_cov_init(void) {
-  const char *path = getenv("BASALT_COV_OUT");
+  const char *path = getenv("BASALT_COV_OUT"), *mpath = getenv("BASALT_MEASURE_OUT");
   g_cov.n = basalt_ncounters();
-  if (!path || !g_cov.n) return;
+  if (!((path && path[0]) || (mpath && mpath[0])) || !g_cov.n) return;
   if ((size_t)(__stop___sancov_pcs - __start___sancov_pcs) != 2 * g_cov.n) return;
   g_cov.first = calloc(g_cov.n, sizeof *g_cov.first);
   if (!g_cov.first) return;
@@ -288,7 +289,7 @@ static size_t basalt_feat_mark(uint8_t *seen) {
    Per-test traces (`BASALT_MEASURE_OUT`)
 
    For measuring a campaign's inputs rather than its verdict (`Basalt/Fuzz/Measure.lean`). A test's
-   *trace* is the set of features it hit; with `BASALT_COV_OUT` also set, each test's trace is hashed,
+   *trace* is the set of features it hit; with `BASALT_MEASURE_OUT` set, each test's trace is hashed,
    and the distinct hashes kept, so that every edge counts the tests that hit it, the accepted ones
    among them, and the distinct traces that contain it. At exit `BASALT_MEASURE_OUT` gets
    `<offset> <tests> <accepted tests> <traces>` per edge hit at least once, and `<file>.tests` each

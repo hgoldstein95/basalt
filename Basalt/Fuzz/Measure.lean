@@ -12,7 +12,7 @@ public import Basalt.Fuzz.Runner
 
 The `measure` backend replays a sample log (`Basalt/Fuzz/SampleLog.lean`) at `FuzzGen` in the
 instrumented executable, one test at a time, so that every backend's inputs are measured by the same
-code: with `BASALT_COV_OUT` and `BASALT_MEASURE_OUT` it records each test's coverage
+code: with `BASALT_COV_OUT` or `BASALT_MEASURE_OUT` it records each test's coverage
 (`Basalt/Fuzz/native.c`), and with `-describe=<file>` each test's outcome and message.
 -/
 

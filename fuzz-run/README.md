@@ -328,8 +328,8 @@ at a time, so every backend's inputs are measured by the same code: it reports h
 agree with the logged outcome (all of them, for the log's own property), and with
 `-describe=<out>` writes `<number> <ns> <logged code> <replayed code> <message>` per test,
 tab-separated (codes `0` pass, `1` fail, `2` discard), the message being a failure's. With
-`BASALT_COV_OUT` the replay writes the coverage dump above, and with `BASALT_MEASURE_OUT=<out>` as
-well, each test's *trace*, the set of edges it hit with their hit-count buckets as libFuzzer counts
+`BASALT_COV_OUT` the replay writes the coverage dump above, and with `BASALT_MEASURE_OUT=<out>`
+(either alone or both) each test's *trace*, the set of edges it hit with their hit-count buckets as libFuzzer counts
 them: `<out>` gets `<offset> <tests> <accepted tests> <distinct traces>` per edge hit, and
 `<out>.tests` each test's `<trace hash> <discarded>`, in order, from which distinct traces, rare
 edges and their curves over tests follow.
