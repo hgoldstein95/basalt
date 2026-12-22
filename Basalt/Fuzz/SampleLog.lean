@@ -62,10 +62,10 @@ def logSample (code : UInt8) (bytes : ByteArray) : IO Unit := do
     h.write (encodeSample i ((← IO.monoNanosNow) - sampleT0) code bytes)
     h.flush
 
-/-- The bytes of `input` a `FuzzGen` run read, which replay it exactly: up to its cursor (the rest
-was never read), or the whole input for a capped run, whose cursor is not reported. -/
+/-- The bytes of `input` a `FuzzGen` run read, which replay it exactly: up to its cursor, the rest
+never having been read (a capped run's cursor is past its whole input). -/
 def replayBytes (input : ByteArray) (r : FuzzResult) : ByteArray :=
-  if r.capped then input else input.extract 0 (min r.cursor input.size)
+  input.extract 0 (min r.cursor input.size)
 
 /-- The records of a sample log, in order: number, nanoseconds, code, buffer. A truncated last
 record (a campaign killed mid-write) is dropped. -/

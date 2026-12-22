@@ -26,7 +26,8 @@ open Basalt.PBT
 private def oneLine (s : String) : String :=
   s.map fun c => if c == '\n' || c == '\t' then ' ' else c
 
-/-- Replay the log `-log=<file>` at `FuzzGen`, each test with its own coverage (`BASALT_COV_OUT`,
+/-- Replay the log `-log=<file>` at `FuzzGen`, reading at most `-max_len` bytes per test as the
+logged campaign did (`maxLenOf`), each test with its own coverage (`BASALT_COV_OUT`,
 `BASALT_MEASURE_OUT`), writing `<number> <ns> <logged code> <replayed code> <message>` per test,
 tab-separated, to `-describe=<file>` if given. The replayed outcome agrees with the logged one when
 the property is the logged campaign's; the count of agreements is reported. -/
@@ -37,7 +38,7 @@ def measureCampaign (T : Property) (argv : Array String) : IO Unit := do
   let mut agree := 0
   for (i, ns, code, bytes) in log do
     covBeforeTestImpl
-    let r := runOne (T FuzzGen) bytes
+    let r := runOne (T FuzzGen) bytes (limit := maxLenOf argv)
     let c := outcomeCode r.outcome
     covAfterTestImpl (if c == 2 then 1 else 0)
     if c == code then agree := agree + 1
