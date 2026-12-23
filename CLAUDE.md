@@ -145,13 +145,14 @@ definition, and the definition is right here to run.
 - **Coverage-guided fuzzing** (`FuzzGen`, the libFuzzer bridge, the opt-in `basalt-fuzz` executable)
   — [fuzz-run/README.md](fuzz-run/README.md) owns the design, the per-platform build contract, and
   the measured comparison between backends. This is the repo's only FFI and native-link config. A
-  generator or property to be fuzzed goes in `BasaltFuzz/`. The SanitizerCoverage scope is set in
-  `lakefile.lean` (on only under `-Kfuzz`) and asserted by `fuzz-run/build.sh`; do not narrow it
-  without re-running the measurement fuzz-run/README.md records. The default build type-checks these
-  modules but emits no C, so a change to the *native* half (bridge, runtime detection, link) is
-  caught only by `fuzz-run/build.sh` and the `basalt-fuzz` CI workflow; a drift from the proved
-  `genBST` is caught by `BasaltTest/Fuzz.lean`. Anything added to the link closure must stay
-  Mathlib-free: import the narrowest module, not an umbrella.
+  generator or property to be fuzzed goes in `BasaltFuzz/`. The SanitizerCoverage scope — the fuzz
+  targets, never `Basalt`, less the generator code `fuzz-run/ignorelist.lean` finds — is set in
+  `lakefile.lean` (on only under `-Kfuzz`) and asserted by `fuzz-run/build.sh`; fuzz-run/README.md
+  records what it costs and buys. The default build type-checks these modules but emits no C, so a
+  change to the *native* half (bridge, runtime detection, link) is caught only by
+  `fuzz-run/build.sh` and the `basalt-fuzz` CI workflow; a drift from the proved `genBST` is caught
+  by `BasaltTest/Fuzz.lean`. Anything added to the link closure must stay Mathlib-free: import the
+  narrowest module, not an umbrella.
 
 ## Gotchas (symptom → cause → pointer)
 

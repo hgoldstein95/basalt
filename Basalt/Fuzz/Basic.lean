@@ -44,6 +44,8 @@ structure FuzzState where
   previous draw's end, and its value is decoded from them, so neither is recorded; most draws cost
   two bytes. `decode` (`Basalt/Fuzz/Encoding.lean`) recovers the draws from it. -/
   trace : Option ByteArray := none
+  /-- The most bytes the run may read; past it the run stops, as a discard (`0`: no limit). -/
+  limit : Nat := 0
 
 /-- A fuzzer-driven interpretation of `Gen`: `choose` reads bytes from an externally supplied buffer.
 
@@ -68,17 +70,28 @@ draw's bounds to `FuzzState.trace` if the run records. `raw` is returned; the va
 @[expose] def drawStep (lo hi : Nat) (s : FuzzState) : Nat × FuzzState :=
   let range := hi - lo + 1
   match s with
-  | { buffer, cursor, trace := some t } =>
+  | { buffer, cursor, trace := some t, limit } =>
     -- The trace is taken out of the state before the read, whose result pair would otherwise share
     -- it, so that it is unshared and the pushes happen in place.
-    let (raw, s) := readNat { buffer, cursor } (bytesFor range)
+    let (raw, s) := readNat { buffer, cursor, limit } (bytesFor range)
     (raw, { s with trace := some (if range ≤ 1 then t else pushVarint (pushVarint t lo) (hi - lo)) })
   | s => readNat s (bytesFor range)
 
+/-- The limit a campaign's runs get (`FuzzState.limit`): libFuzzer's `-max_len`, Basalt's default
+for it when the command line does not set one. No input is longer, so a byte past it is never the
+fuzzer's, and every draw there is `0`; a rejection loop that terminates almost surely at `IO`
+(redraw until inhabited) redraws the same rejected value forever there. It is not a tail call, so
+without a limit it overflows the stack, and the process then hangs, which libFuzzer's `-timeout`
+does not catch. -/
+def defaultMaxLen : Nat := 65536
+
 /-- `choose` is one draw (`drawStep`): it reads `bytesFor (hi - lo + 1)` bytes, recording the draw
-under `--cmp`, and reduces them into `[lo, hi]`. Total. -/
+under `--cmp`, and reduces them into `[lo, hi]`. Total, except past the run's `limit`, where it is
+the bottom `none` (`runOne`: a capped discard). -/
 instance : RandomChoice FuzzGen where
   choose lo hi h := do
+    let s ← get
+    if s.limit != 0 && s.cursor > s.limit then StateT.lift none
     let raw ← modifyGet (drawStep lo hi)
     have := Nat.mod_lt raw (show hi - lo + 1 > 0 by omega)
     pure (ULift.up ⟨lo + raw % (hi - lo + 1), by omega⟩)
@@ -93,21 +106,26 @@ structure FuzzResult where
   cursor : Nat
   /-- The draws' ranges, if recorded (`FuzzState.trace`). -/
   trace : ByteArray := .empty
+  /-- The run read past its `limit` and was stopped; its outcome is a discard. -/
+  capped : Bool := false
   deriving Inhabited
 
 /-- How many of the bytes a run read its input of `size` bytes did not have: the zeros it read past
 the end. -/
 @[expose] def FuzzResult.deficit (r : FuzzResult) (size : Nat) : Nat := r.cursor - size
 
-/-- Run a property on one input buffer — the pure core the C bridge calls per input. The `none` case
-is the `partial_fixpoint` bottom, unreachable for a productive generator; we map it to `discard` for
-totality, with nothing read to report. `traced` records the draws' ranges. -/
-def runOne (T : PropM FuzzGen Unit) (bytes : ByteArray) (traced : Bool := false) : FuzzResult :=
+/-- Run a property on one input buffer — the pure core the C bridge calls per input, reading at most
+`limit` bytes (`0`: no limit). The `none` case is the `partial_fixpoint` bottom, which a run reaches
+only past its limit; it is a discard, marked `capped`, whose cursor is the limit plus one, the least
+it read. `traced` records the draws' ranges. -/
+def runOne (T : PropM FuzzGen Unit) (bytes : ByteArray) (traced : Bool := false)
+    (limit : Nat := defaultMaxLen) : FuzzResult :=
   let s0 : FuzzState :=
-    { buffer := bytes, cursor := 0, trace := if traced then some (.emptyWithCapacity 256) else none }
+    { buffer := bytes, cursor := 0, trace := if traced then some (.emptyWithCapacity 256) else none,
+      limit }
   match (runProp T).run s0 with
   | some (outcome, s) => { outcome, cursor := s.cursor, trace := s.trace.getD .empty }
-  | none              => { outcome := Except.error .discard, cursor := 0 }
+  | none              => { outcome := Except.error .discard, cursor := limit + 1, capped := true }
 
 /-! ## Tracing agrees with `decode`
 
@@ -130,7 +148,7 @@ theorem decode_drawStep (lo hi : Nat) (h : lo ≤ hi) (s : FuzzState) (es : List
       decode (encode .empty es') s.buffer =
         decode (encode .empty es) s.buffer ++
           (if hi - lo + 1 ≤ 1 then [] else [⟨lo, hi, s.cursor, lo + r.1 % (hi - lo + 1)⟩]) := by
-  obtain ⟨buffer, cursor, trace⟩ := s
+  obtain ⟨buffer, cursor, trace, limit⟩ := s
   simp only at ht hc
   subst ht
   simp only [drawStep, readNat]

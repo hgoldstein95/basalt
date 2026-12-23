@@ -7,6 +7,7 @@ module
 
 public import Basalt.Combinators
 public import Basalt.Fuzz.Runner
+public import Basalt.Fuzz.SampleLog
 meta import Basalt.Fuzz.Runner
 public import BasaltExamples.BST
 meta import BasaltExamples.BST
@@ -296,3 +297,57 @@ private def replayMismatches (n : Nat) (seed : UInt64) : Nat := Id.run do
 #guard (splitFlags #["--hybrid=18446744073709551615"]).bad.isEmpty
 #guard (splitFlags #["--hybrid=18446744073709551616"]).bad == #["--hybrid"]
 #guard (splitFlags #["--hybrid=0"]).bad == #["--hybrid"]
+
+/-! ### The read limit
+
+A rejection loop redraws `0` forever past the input's end; past its `limit` (`-max_len`) the run
+stops as a discard, marked `capped`, with the limit plus one as its cursor, instead of overflowing
+the stack. -/
+
+private def redraw : FuzzGen Nat := do
+  let x ← chooseNat 0 1
+  if x == 0 then redraw else pure x
+partial_fixpoint
+
+private def propRedraw : PropM FuzzGen Unit := forAll redraw (· == 1)
+
+private def renderCapped (r : FuzzResult) : String :=
+  s!"{render r} (capped {r.capped}, cursor {r.cursor})"
+
+/- The loop never draws a `1` past the end: capped. -/
+/-- info: discard (capped true, cursor 65) -/
+#guard_msgs in #eval IO.println (renderCapped (runOne propRedraw (bytes []) (limit := 64)))
+
+/- A `1` in the input ends the loop: a test, not capped. -/
+/-- info: pass (capped false, cursor 3) -/
+#guard_msgs in #eval IO.println (renderCapped (runOne propRedraw (bytes [0, 0, 1]) (limit := 64)))
+
+/- The default limit is the default `-max_len`, and `0` and an unset `-max_len` both mean it. -/
+#guard (runOne propRedraw (bytes [])).cursor == defaultMaxLen + 1
+#guard maxLenOf #["-max_len=100"] == 100 && maxLenOf #["-max_len=0"] == defaultMaxLen &&
+  maxLenOf #[] == defaultMaxLen
+
+/-! ### The sample log
+
+A log decodes to the records written, a record cut short by a killed campaign is dropped, and a
+logged buffer is the part of the input the run read, which replays it. -/
+
+private def twoRecords : ByteArray :=
+  encodeSample 1 5 0 (bytes [7]) ++ encodeSample 2 300 2 (bytes [])
+
+#guard (decodeSamples twoRecords).map (fun (i, ns, c, b) => (i, ns, c, b.toList)) ==
+  #[(1, 5, 0, [7]), (2, 300, 2, [])]
+#guard (decodeSamples (twoRecords.extract 0 (twoRecords.size - 1))).size == 1
+
+#guard (replayBytes (bytes [0, 0, 1, 9, 9]) (runOne propRedraw (bytes [0, 0, 1, 9, 9]))).toList ==
+  [0, 0, 1]
+#guard (replayBytes (bytes [0, 0]) (runOne propRedraw (bytes [0, 0]) (limit := 64))).toList == [0, 0]
+
+/-! ### The default backend
+
+Registration follows import order, and `record` (imported through `Runner`) registers before
+`fuzz`; `fuzz` is still the default, by its `priority`. -/
+
+#guard ((registered_backends% : List Backend).map (·.name)).idxOf "record" <
+  ((registered_backends% : List Backend).map (·.name)).idxOf "fuzz"
+#guard (findBackend registered_backends% none).map (·.name) == some "fuzz"
