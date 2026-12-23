@@ -60,6 +60,10 @@ against the run's input to find the draws to write into. -/
 @[extern "basalt_fuzz_note_trace"]
 opaque noteTraceImpl (trace : @& ByteArray) : BaseIO Unit
 
+/-- Count a run stopped past its limit, `-max_len` (`[basalt] … capped N`); it is also a discard. -/
+@[extern "basalt_fuzz_note_capped"]
+opaque noteCappedImpl : BaseIO Unit
+
 /-- Arm `--cmp` in the C bridge: plant compared operands into recorded draws, and with `literals` the
 constants offered by `cmpLiteralImpl` too (`fuzz-run/README.md`, "Planting compared values"). -/
 @[extern "basalt_cmp_arm"]
@@ -84,13 +88,21 @@ def tally (counters : IO.Ref (Nat × Nat)) (outcome : TestOutcome)
     onFail msg runs discards
     pure 1
 
-/-- Run the property on one input, for the C bridge (`tally`); `traced` records its draws'
-ranges. -/
+/-- The read limit of a campaign's runs (`FuzzState.limit`): its `-max_len`, or `defaultMaxLen` when
+that is unset or `0` (libFuzzer's "choose one"). -/
+def maxLenOf (argv : Array String) : Nat :=
+  match (flagValue? argv "-max_len=").bind String.toNat? with
+  | some 0 | none => defaultMaxLen
+  | some n => n
+
+/-- Run the property on one input, for the C bridge (`tally`), reading at most `limit` bytes;
+`traced` records its draws' ranges. -/
 def runOneFuzz (counters : IO.Ref (Nat × Nat)) (T : PropM FuzzGen Unit) (traced : Bool)
-    (bytes : ByteArray) : IO UInt8 := do
-  let r := runOne T bytes traced -- run the property test
+    (limit : Nat) (bytes : ByteArray) : IO UInt8 := do
+  let r := runOne T bytes traced limit -- run the property test
   noteCursorImpl r.cursor.toUInt64 -- the bytes it read, for `--truncate`
   if traced then noteTraceImpl r.trace
+  if r.capped then noteCappedImpl
   tally counters r.outcome fun msg runs discards =>
     reportFailure msg
       #[("input bytes", s!"{bytes.toList.map (fun b => b.toNat)}"),
@@ -115,21 +127,28 @@ def goFuzz (T : PropM FuzzGen Unit) (argv : Array String := #[]) (truncate : Boo
   let counters ← match counters? with | some c => pure c | none => IO.mkRef (0, 0)
   -- Report nothing after `goImpl`: libFuzzer `exit()`s when `-runs` is exhausted, so a line placed
   -- there silently never appears (the tally lives in `runOneFuzz`, the statistics in an `atexit`).
-  goImpl (fun bytes => runOneFuzz counters T traced bytes) argv truncate
+  goImpl (fun bytes => runOneFuzz counters T traced (maxLenOf argv) bytes) argv truncate
 
 /-- Replay one saved input file against a property (no fuzzer): reproduces the outcome
 deterministically and prints it. This is how a saved artifact (`crash-…`) is consumed.
 
 The bytes alone are the whole reproduction: zero-extension is a property of `byteAt`, not a
-campaign setting, so an artifact means the same thing however it was produced. -/
+campaign setting, so an artifact means the same thing however it was produced. The run has no read
+limit: an artifact's run finished within its campaign's. -/
 def replay (T : PropM FuzzGen Unit) (path : String) : IO Unit := do
   let bytes ← IO.FS.readBinFile path
   IO.println s!"[basalt] replaying {path} ({bytes.size} bytes)"
-  let r := runOne T bytes
+  let r := runOne T bytes (limit := 0)
   match r.outcome with
   | Except.ok () => IO.println s!"outcome: pass ({r.deficit bytes.size} bytes short)"
   | Except.error .discard => IO.println s!"outcome: discard ({r.deficit bytes.size} bytes short)"
   | Except.error (.fail msg) => reportFailure msg
+
+/-- libFuzzer's `-seed=N`, when `N` is positive (`0` asks libFuzzer for a random seed): it seeds
+`io-cov`'s choices and a hybrid campaign's random rounds as it seeds libFuzzer, so that every
+backend's run is reproducible from its command line. -/
+def seedOf (argv : Array String) : Option UInt64 :=
+  (flagValue? argv "-seed=" >>= String.toNat?).bind fun n => if n == 0 then none else some n.toUInt64
 
 /-! ## Hybrid campaigns -/
 
@@ -187,7 +206,9 @@ def goHybrid (T : Property) (rule : SwitchRule) (argv : Array String) (truncate 
     | .stale => "switching both ways by stale effort"
     | .fixed tests => s!"fuzzing after {tests} tests"}"
   let counters ← IO.mkRef (0, 0)
-  let gen ← IO.mkRef (← SplitMix.newIO)
+  let gen ← IO.mkRef (← match seedOf argv with
+    | some s => pure (SplitMix.ofSeed s)
+    | none => SplitMix.newIO)
   let artifactPrefix := (flagValue? argv "-artifact_prefix=").getD ""
   let finds ← IO.mkRef #[]
   let seeds := do pure ((cover (← finds.modifyGet (·, #[])).toList).toArray.map (·.bytes))
@@ -238,7 +259,7 @@ grow as long as its generator reads (`fuzz-run/README.md`, "Truncation"). -/
 def withDefaults (argv : Array String) : Array String :=
   let set (flag value : String) (a : Array String) :=
     if (flagValue? a flag).isSome then a else a.push (flag ++ value)
-  argv |> set "-len_control=" "0" |> set "-max_len=" "65536"
+  argv |> set "-len_control=" "0" |> set "-max_len=" (toString defaultMaxLen)
 
 /-- The coverage-guided backend, for `Basalt.PBT.dispatch`. `--truncate`, `--hybrid` and `--cmp` are
 Basalt's own (`fuzz-run/README.md`); the rest of `argv` goes to libFuzzer, and a saved artifact —
@@ -261,7 +282,8 @@ def fuzzBackend : Backend where
 /-- Random testing at `IO`, as the `io` backend does it, with each test's coverage counted the way
 `fuzz` counts it (`BASALT_COV_OUT`): the baseline a fuzzing campaign's coverage is compared
 against, in the same instrumented binary, with only the source of the choices changed. -/
-def ioCovCampaign (T : Property) (argv : Array String) : IO Unit :=
+def ioCovCampaign (T : Property) (argv : Array String) : IO Unit := do
+  if let some s := seedOf argv then ioGen.set (SplitMix.ofSeed s)
   campaign "IO (coverage counted)"
     (do covBeforeTestImpl; let o ← runProp (T IO)
         covAfterTestImpl (if o matches .error .discard then 1 else 0); pure o)
