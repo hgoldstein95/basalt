@@ -29,19 +29,21 @@ def ignorelistArgs : Array String :=
 `fuzz-run/build.sh` passes, and off otherwise.
 
 It cannot be on unconditionally. Lake compiles a library's C with that library's `moreLeancArgs`
-whenever an executable links its modules, and every executable that imports `Basalt` links some of
-them. An instrumented `Basalt` therefore reaches every downstream executable, which then fails to
-link: nothing but `basalt-fuzz` supplies the libFuzzer runtime that defines `__sanitizer_cov_*`.
-`-K` options are the root package's alone, so a package that requires Basalt gets `fuzz` only by
-asking for it: ``require basalt … with NameMap.empty.insert `fuzz "true"``. -/
+whenever an executable links its modules, so an instrumented library reaches every executable that
+links it, which then fails to link: nothing but a fuzz executable supplies the libFuzzer runtime that
+defines `__sanitizer_cov_*`. `-K` options are the root package's alone, so a package that requires
+Basalt gets `fuzz` (its `-O1` and the `nat_hook.h` path) only by asking for it:
+``require basalt … with NameMap.empty.insert `fuzz "true"``. -/
 def fuzzLeancArgs : Array String :=
   if fuzz then #["-O1", "-fsanitize=fuzzer-no-link"] ++ ignorelistArgs else #[]
 
-/-- `Basalt`'s own flags, without `trace-cmp`: its comparisons (cursors, ranges) are never a target's,
-and only crowd the tables of compared values that `--cmp` and libFuzzer plant from (measured,
-fuzz-run/README.md, "Planting compared values"). -/
+/-- `Basalt`'s own flags under `-Kfuzz`: optimized as the targets are, so that the code it
+specializes into them is compiled alike, but uninstrumented. Its code is the generators' and the
+interpretation's, never a target's, and libFuzzer should reward only what the property reaches of the
+code under test (fuzz-run/README.md, "Keeping generator code out of the signal"); `fuzz-run/build.sh`
+asserts that no `Basalt` object carries coverage. -/
 def basaltLeancArgs : Array String :=
-  if fuzzLeancArgs.isEmpty then #[] else fuzzLeancArgs.push "-fno-sanitize-coverage=trace-cmp"
+  if fuzz then #["-O1"] else #[]
 
 /-- The fuzz targets' and the executable root's flags: `-include` makes their Lean `Nat` comparisons
 visible to `--cmp` (`Basalt/Fuzz/nat_hook.h`, by its absolute path: the compiler runs in the root
@@ -52,15 +54,6 @@ def targetLeancArgs : Array String :=
   if fuzzLeancArgs.isEmpty then #[]
   else fuzzLeancArgs ++ #["-include", (__dir__ / "Basalt" / "Fuzz" / "nat_hook.h").toString]
 
-/-
-Under `-Kfuzz`, `-fsanitize=fuzzer-no-link` here is *not* about fuzzing Basalt: it is about what
-libFuzzer can see of a generator's progress. Where a staged benchmark writes its guards itself
-(`chain-n`), coverage of this library adds nothing; where progress means "the generator's loop ran
-one more iteration" (`long-n`), the edges that distinguish iteration depth are in `Fuzz/` and
-`Combinators.lean`, and dropping the flag here costs `long-16` a third of its success rate at a
-fixed budget and `long-64` nearly two thirds of its own (measured, fuzz-run/README.md). The cost is
-25% throughput, paid only by `basalt-fuzz`.
--/
 @[default_target]
 lean_lib Basalt where
   globs := #[.andSubmodules `Basalt]
@@ -75,10 +68,10 @@ lean_lib BasaltTest where
   globs := #[.submodules `BasaltTest]
 
 /-
-The code `basalt-fuzz` fuzzes: generators, properties, and the buggy operations under test.
-Together with `Basalt` above and the executable root below, this is the instrumented set — every
-first-party module in the link closure; `fuzz-run/build.sh` asserts each object carries the sancov
-section.
+The code `basalt-fuzz` fuzzes: properties, the buggy operations under test, and the generators,
+which `fuzz-run/build.sh` leaves out (`fuzz-run/ignorelist.lean`). With the executable root below,
+this is the instrumented set; `fuzz-run/build.sh` asserts each of its objects carries the sancov
+section and no `Basalt` object does.
 
 These modules must not be matched by any other library's globs. Lake resolves a module claimed by
 two libraries to one of their configurations silently, and an uninstrumented `BasaltFuzz` still

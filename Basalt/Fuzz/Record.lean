@@ -76,10 +76,10 @@ are read back by `FuzzGen`'s `readNat` as the value it drew — so `FuzzGen`'s `
 same choice and leaves its cursor where the next draw's bytes begin. The bytes are in the buffer,
 so nothing past it is read. -/
 theorem readNat_recordDraw (s : RecordState) (range : Nat) (hr : 0 < range) (post : ByteArray)
-    (trace : Option ByteArray) :
-    readNat ⟨(recordDraw s range).2.bytes ++ post, s.bytes.size, trace⟩ (bytesFor range) =
+    (trace : Option ByteArray) (limit : Nat) :
+    readNat ⟨(recordDraw s range).2.bytes ++ post, s.bytes.size, trace, limit⟩ (bytesFor range) =
       ((recordDraw s range).1,
-       ⟨(recordDraw s range).2.bytes ++ post, s.bytes.size + bytesFor range, trace⟩) := by
+       ⟨(recordDraw s range).2.bytes ++ post, s.bytes.size + bytesFor range, trace, limit⟩) := by
   have hpow := le_pow_bytesFor range
   have hd := SplitMix.randNat_mem s.rng
     (Nat.zero_le (range * (256 ^ bytesFor range / range) - 1))
