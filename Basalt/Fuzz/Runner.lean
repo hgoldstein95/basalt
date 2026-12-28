@@ -8,6 +8,7 @@ module
 public import Basalt.Fuzz.Basic
 public import Basalt.Fuzz.Cover
 public import Basalt.Fuzz.Record
+public import Basalt.Fuzz.SampleLog
 public import Basalt.IO
 public import Basalt.PBT.Driver
 
@@ -103,11 +104,13 @@ def runOneFuzz (counters : IO.Ref (Nat × Nat)) (T : PropM FuzzGen Unit) (traced
   noteCursorImpl r.cursor.toUInt64 -- the bytes it read, for `--truncate`
   if traced then noteTraceImpl r.trace
   if r.capped then noteCappedImpl
-  tally counters r.outcome fun msg runs discards =>
+  let code ← tally counters r.outcome fun msg runs discards =>
     reportFailure msg
       #[("input bytes", s!"{bytes.toList.map (fun b => b.toNat)}"),
         ("runs", s!"{runs} ({discards} discarded)"),
         ("buffer", s!"{bytes.size} bytes, {r.deficit bytes.size} short")]
+  if sampleLogPath.isSome then logSample code (replayBytes bytes r)
+  pure code
 
 /-- Start a fuzzing campaign for property `T`. `argv` is forwarded to libFuzzer (corpus dirs,
 `-runs`, `-max_len`, `-artifact_prefix`, …), `truncate` arms `--truncate`, and `traced` has each run
@@ -143,12 +146,6 @@ def replay (T : PropM FuzzGen Unit) (path : String) : IO Unit := do
   | Except.ok () => IO.println s!"outcome: pass ({r.deficit bytes.size} bytes short)"
   | Except.error .discard => IO.println s!"outcome: discard ({r.deficit bytes.size} bytes short)"
   | Except.error (.fail msg) => reportFailure msg
-
-/-- libFuzzer's `-seed=N`, when `N` is positive (`0` asks libFuzzer for a random seed): it seeds
-`io-cov`'s choices and a hybrid campaign's random rounds as it seeds libFuzzer, so that every
-backend's run is reproducible from its command line. -/
-def seedOf (argv : Array String) : Option UInt64 :=
-  (flagValue? argv "-seed=" >>= String.toNat?).bind fun n => if n == 0 then none else some n.toUInt64
 
 /-! ## Hybrid campaigns -/
 
@@ -189,7 +186,7 @@ def runOneRandom (counters : IO.Ref (Nat × Nat)) (T : PropM RecordGen Unit)
   if outcome matches .ok _ then
     let feats ← hybridJudgeImpl bytes.size.toUInt64
     if !feats.isEmpty then finds.modify (·.push { bytes, feats })
-  tally counters outcome fun msg runs discards => do
+  let code ← tally counters outcome fun msg runs discards => do
     let path := s!"{artifactPrefix}crash-random-{runs + discards}"
     let saved ← try IO.FS.writeBinFile path bytes; pure path
       catch e => pure s!"not saved ({e})"
@@ -197,6 +194,8 @@ def runOneRandom (counters : IO.Ref (Nat × Nat)) (T : PropM RecordGen Unit)
       #[("input bytes", s!"{bytes.toList.map (fun b => b.toNat)}"),
         ("runs", s!"{runs} ({discards} discarded), failing in a random round"),
         ("artifact", saved)]
+  logSample code bytes
+  pure code
 
 /-- A hybrid campaign: random and coverage-guided rounds in one libFuzzer loop, switching by `rule`.
 Every round's tests count against the one `-runs` budget. -/
@@ -268,11 +267,15 @@ which *is* a `FuzzGen` input buffer — can be replayed. -/
 def fuzzBackend : Backend where
   name := "fuzz"
   flags := ours
+  -- An executable that links libFuzzer is for fuzzing; its random backends are its baselines.
+  priority := 1
   campaign T argv := do
     let f := splitFlags argv
     if !f.bad.isEmpty then
       usageError s!"malformed: {f.bad.toList}; --truncate, --cmp and --no-literals take no value, \
         --no-literals needs --cmp, --hybrid nothing or a number of tests from 1 to 2^64 - 1"
+    if sampleLogPath.isSome && (f.rest.any fun a => isFlag "-fork" a || isFlag "-jobs" a) then
+      usageError "BASALT_SAMPLE_OUT is one process's log: -fork and -jobs would interleave theirs"
     if let some literals := f.cmp then cmpArmImpl literals
     match f.hybrid with
     | some rule => goHybrid T rule (withDefaults f.rest) f.truncate f.cmp.isSome

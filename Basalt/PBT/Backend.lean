@@ -37,6 +37,11 @@ structure Backend where
   single-dash flags (`-runs=`, libFuzzer's) are passed on unchecked, since one command line serves
   every backend. -/
   flags : List String := []
+  /-- Whether `dispatch` runs this backend when the command line names none: the registered backend
+  of highest priority does, the first registered among equals. Registration follows import order,
+  which an executable does not choose, so the backend an executable is for outranks the others it
+  also offers. -/
+  priority : Nat := 0
 
 meta section
 
