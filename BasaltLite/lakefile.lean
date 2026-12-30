@@ -11,7 +11,7 @@ package basalt where
   version := v!"0.1.0"
   leanOptions := #[⟨`backward.proofsInPublic, true⟩]
 
-require plausible from git "https://github.com/leanprover-community/plausible" @ "v4.35.0"
+require plausible from git "https://github.com/leanprover-community/plausible" @ "v4.36.0"
 
 require splitmix from git "https://github.com/hgoldstein95/splitmix" @ "splitmix-0.3.0"
 
