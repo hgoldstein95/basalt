@@ -133,7 +133,7 @@ theorem genTerm.sound_complete : IsSoundAndComplete (genTerm Γ τ) (Typing Γ �
       have hmem := varsWithType_complete hx
       rw [genTerm.eq_def, SPMF.mem_support_iff_may]
       walk [genType.sound_complete.complete.obs, Bool.arbitrary.sound_complete.complete.obs]
-      all_goals simp [List.ne_nil_of_mem hmem, hmem]
+      simp [List.ne_nil_of_mem hmem, hmem]
     | TAbs Γ body τ1 τ2 _ ih =>
       rw [genTerm, SPMF.mem_support_iff_may]
       walk [genType.sound_complete.complete.obs, Bool.arbitrary.sound_complete.complete.obs]
@@ -144,6 +144,6 @@ theorem genTerm.sound_complete : IsSoundAndComplete (genTerm Γ τ) (Typing Γ �
         ⟨τ1, e1, ih1, e2, ih2, rfl⟩
       rw [genTerm.eq_def, SPMF.mem_support_iff_may]
       walk [genType.sound_complete.complete.obs, Bool.arbitrary.sound_complete.complete.obs]
-      all_goals split <;> simp only [happ, or_true]
+      split <;> simp only [happ, or_true]
 
 end STLC

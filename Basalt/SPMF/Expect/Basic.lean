@@ -47,7 +47,7 @@ theorem expect_bind (x : SPMF α) (g : α → SPMF β) (f : β → ℝ≥0∞) :
         rw [← ENNReal.tsum_mul_right]
         congr 1; ext a
         rw [mul_assoc]
-    _ = ∑' a, ∑' b, x a * (g a b * f b) := ENNReal.tsum_comm
+    _ = ∑' a, ∑' b, x a * (g a b * f b) := tsum_comm
     _ = ∑' a, x a * ∑' b, g a b * f b := by
         congr 1; ext a
         rw [ENNReal.tsum_mul_left]
@@ -69,12 +69,12 @@ theorem expect_const (p : SPMF α) (c : ℝ≥0∞) :
 
 theorem expect_mono {p : SPMF α} {f g : α → ℝ≥0∞} (h : ∀ a, f a ≤ g a) :
     expect p f ≤ expect p g :=
-  ENNReal.tsum_le_tsum fun a => by gcongr; exact h a
+  tsum_le_tsum fun a => by gcongr; exact h a
 
 theorem expect_mono_support {p : SPMF α} {f g : α → ℝ≥0∞}
     (h : ∀ a ∈ p.support, f a ≤ g a) : expect p f ≤ expect p g := by
   unfold expect
-  refine ENNReal.tsum_le_tsum fun a => ?_
+  refine tsum_le_tsum fun a => ?_
   by_cases ha : a ∈ p.support
   · exact mul_le_mul_right (h a ha) _
   · rw [(apply_eq_zero_iff p a).mpr ha]
@@ -83,7 +83,7 @@ theorem expect_mono_support {p : SPMF α} {f g : α → ℝ≥0∞}
 theorem expect_add (p : SPMF α) (f g : α → ℝ≥0∞) :
     expect p (fun a => f a + g a) = expect p f + expect p g := by
   unfold expect
-  rw [← ENNReal.tsum_add]
+  rw [← tsum_add]
   congr 1; ext a; rw [mul_add]
 
 theorem expect_mul_left (p : SPMF α) (c : ℝ≥0∞) (f : α → ℝ≥0∞) :
@@ -113,7 +113,7 @@ theorem expect_le_of_support {p : SPMF α} {f : α → ℝ≥0∞} {c : ℝ≥0�
 theorem expect_pos_iff {p : SPMF α} {f : α → ℝ≥0∞} :
     0 < expect p f ↔ ∃ a ∈ p.support, 0 < f a := by
   unfold expect
-  rw [pos_iff_ne_zero, ne_eq, ENNReal.tsum_eq_zero, not_forall]
+  rw [pos_iff_ne_zero, ne_eq, tsum_eq_zero_iff, not_forall]
   constructor
   · rintro ⟨a, ha⟩
     have := mul_ne_zero_iff.mp ha
@@ -181,7 +181,7 @@ theorem prob_mono {p : SPMF α} {E F : Set α} (h : E ⊆ F) : prob p E ≤ prob
 theorem prob_eq_zero_iff (p : SPMF α) (E : Set α) :
     prob p E = 0 ↔ ∀ a ∈ p.support, a ∉ E := by
   unfold prob expect
-  rw [ENNReal.tsum_eq_zero]
+  rw [tsum_eq_zero_iff]
   constructor
   · intro h a ha hE
     have := h a
@@ -247,7 +247,7 @@ section continuity
 /-- `expect` is continuous along a chain. -/
 theorem expect_csup {c : SPMF α → Prop} (hc : chain c) (f : α → ℝ≥0∞) :
     expect (CCPO.csup hc) f = ⨆ p, ⨆ (_ : c p), expect p f := by
-  refine le_antisymm ?_ (iSup₂_le fun p hp => ENNReal.tsum_le_tsum fun a =>
+  refine le_antisymm ?_ (iSup₂_le fun p hp => tsum_le_tsum fun a =>
     mul_le_mul_left (le_csup hc hp a) _)
   unfold expect
   simp_rw [csup_apply hc, ENNReal.iSup_mul]

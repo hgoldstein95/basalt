@@ -123,6 +123,11 @@ exhausting it is a give-up, not a pass. -/
 /-- info: runs=0 discards=30 counterexample=none gaveUp=true -/
 #guard_msgs in #eval do IO.println (summary (← runCampaign (propDiscard : PropM IO Unit) 10 (maxDiscardRatio := 3)))
 
+/- A time limit stops the campaign at its deadline, before the run budget: with a limit of zero
+seconds, it runs nothing. -/
+/-- info: runs=0 discards=0 counterexample=none gaveUp=false -/
+#guard_msgs in #eval do IO.println (summary (← runCampaign (propPass : PropM IO Unit) 1000000 (maxSeconds := some 0)))
+
 /- A discard budget of zero still runs every input that is not discarded. -/
 /-- info: runs=25 discards=0 counterexample=none gaveUp=false -/
 #guard_msgs in #eval do IO.println (summary (← runCampaign (propPass : PropM IO Unit) 25 (maxDiscardRatio := 0)))
@@ -165,9 +170,22 @@ runs           : 0 (30 discarded)
 
 #guard runsOf #["-runs=7"] == 7
 #guard runsOf #["some-dir", "-max_len=64"] 5 == 5
+#guard maxSecondsOf #["-max_total_time=30"] == some 30
+#guard maxSecondsOf #["-max_total_time=0"] == none
+#guard maxSecondsOf #["-runs=7"] == none
 #guard (findBackend [ioBackend, plausibleBackend] none).map (·.name) == some "io"
 #guard (findBackend [ioBackend, plausibleBackend] (some "plausible")).map (·.name) == some "plausible"
 #guard (findBackend [ioBackend, plausibleBackend] (some "fuzz")).isNone
+-- The default is the highest `priority`, wherever it is registered; the first among equals.
+#guard (findBackend [ioBackend, { plausibleBackend with priority := 1 }] none).map (·.name) ==
+  some "plausible"
+#guard (findBackend [{ ioBackend with priority := 1 }, { plausibleBackend with priority := 1 }]
+  none).map (·.name) == some "io"
+
+/- A `--` flag the backend does not take is reported, so that `--backend=io --hybrid` cannot run as a
+plain random campaign; a single-dash flag is any backend's. -/
+#guard strayFlags ioBackend ["-runs=5", "corpus", "--hybrid"] == ["--hybrid"]
+#guard strayFlags { ioBackend with flags := ["--truncate"] } ["--truncate", "--truncate=1"] == []
 
 /- `@[basalt_backend]` registers in declaration order, and `dispatch` reads that list where it is
 called: everything Basalt itself offers, with `io` as the default. -/

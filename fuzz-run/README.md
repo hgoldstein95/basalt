@@ -19,7 +19,7 @@ supported platforms, and limitations.
 
 ## Design
 
-### The interpretation (`Basalt/Fuzz/Basic.lean`)
+### The interpretation (`Basalt/Fuzz/Basic.lean`, `Basalt/Fuzz/Encoding.lean`)
 
 `FuzzGen` is `StateT FuzzState Option` over the byte buffer and a read cursor — a *pure* state monad,
 so one fuzzer input is a pure function `ByteArray → TestOutcome` (`runOne`). That makes the C
@@ -28,40 +28,47 @@ boundary trivial and every input exactly reproducible from its bytes.
 The extension point is the usual one: supply the component instances and `Gen FuzzGen` follows by
 `inferInstance` (`Basalt/Gen.lean`). The whole interpretation is one `RandomChoice` instance plus the
 flat order on `Option`, whose `none` is the bottom that `partial_fixpoint` needs for recursive
-generators (`Basalt.PlausibleGen`/`GenStats` use the same recipe with `Except`). There is
-deliberately no fuel and no failure case: termination is the generator's own concern, with
-libFuzzer's `-timeout`/`-rss_limit_mb` as the backstop for a genuinely divergent one.
+generators (`Basalt.PlausibleGen`/`GenStats` use the same recipe with `Except`). There is no fuel;
+the one failure case is a run that reads more than libFuzzer's `-max_len` bytes (Basalt's default
+64 KB). No input is longer, so every draw past it is `0`, and a rejection loop that ends almost
+surely at `IO` (redraw until inhabited) redraws the same rejected value forever, overflows the stack
+and hangs the process, which libFuzzer's `-timeout` does not catch. Such a run stops as a discard,
+rejected to libFuzzer like any other, and is counted as `capped` in the `[basalt] runs …` line; its
+cursor is reported as the limit plus one, so `--truncate` leaves its input whole.
 
-`choose` reads the *smallest* number of bytes covering the range and reduces modulo it (crowbar's
-encoding), which keeps a tight, mutation-friendly map from corpus bytes to structural choices. Past
-the end of the buffer it reads `0`. Both properties matter: `choose` is total, and *bytes → execution*
-is deterministic, which is what coverage-guided mutation relies on.
+Each `choose` call is a *draw*: a range `[lo, hi]`, the bytes it reads, and the *value* they decode
+to. `choose` reads the *smallest* number of bytes covering the range and reduces modulo it
+(crowbar's encoding), which keeps a tight, mutation-friendly map from corpus bytes to structural
+choices. Past the end of the buffer it reads `0`. Both properties matter: `choose` is total, and
+*bytes → execution* is deterministic, which is what coverage-guided mutation relies on.
 
 The buffer is finite and a generator's appetite is not, so a run can outrun its bytes. The cursor is
-not clamped, so how far it overshot survives as the `FuzzResult.deficit` — the one thing the fuzzer
-can be told about the zeros it did not supply; see [Extending the buffer](#extending-the-buffer).
+not clamped, so a run reports how many bytes it read (`FuzzResult.cursor`, past the end included) and
+how many of those it was not given (`FuzzResult.deficit`, the cursor past the input's length);
+[`--truncate`](#truncation) cuts an input
+to its cursor before mutating it.
 
 ### The C bridge (`Basalt/Fuzz/native.c`, `Basalt/Fuzz/Runner.lean`)
 
 ```
  ┌────────────────────── Lean executable (owns main) ───────────────────────┐
- │ main → PBT.dispatch → Fuzz.go T argv                                     │
+ │ main → PBT.dispatch → Fuzz.goFuzz T argv                                 │
  │   T : PropM G Unit          -- the property, polymorphic in the Gen G     │
- │   go builds  run : ByteArray → IO UInt8  and hands it to the bridge ──┐   │
+ │   goFuzz builds run : ByteArray → IO UInt8 for the bridge ────────────┐   │
  │                                                                      ▼   │
  │ RandomChoice FuzzGen          ┌──── C bridge (Basalt/Fuzz/native.c) ────┐ │
- │  choose reads bytes from      │ basalt_fuzz_go(run, argv, grow):        │ │
+ │  choose reads bytes from      │ basalt_fuzz_go(run, argv, truncate):    │ │
  │  FuzzState.buffer/cursor,     │   store run in a global slot            │ │
  │  reading 0 past end-of-buf    │   LLVMFuzzerRunDriver(argc, argv, cb)   │ │
  │      ▲  pure Option state     │ cb = LLVMFuzzerTestOneInput(Data,Size):◀┼─┼┐
  │ FuzzGen α =                   │   arr := ByteArray copy of (Data,Size)  │ ││
  │  StateT FuzzState Option      │   code := run arr        (: IO UInt8)   │ ││
  │      │                        │   1 → (Lean printed it) abort()         │ ││
- │      └─ deficit ──────────────┼─▶ basalt_fuzz_note_deficit(deficit)     │ ││
+ │      └─ cursor ───────────────┼─▶ basalt_fuzz_note_cursor(cursor)       │ ││
  │                               │   2 → return -1 (discard) ; else 0      │ ││
  │                               │ LLVMFuzzerCustomMutator(Data,Size,Max): │ ││
- │                               │   if `grow` and Data ran short: append  │ ││
- │                               │   `deficit` zeros, then LLVMFuzzerMutate│ ││
+ │                               │   --truncate: cut Data to the cursor    │ ││
+ │                               │   its run read; then LLVMFuzzerMutate   │ ││
  │                               │   (the default suite, which it replaces)│ ││
  │                               └─────────────────────────────────────────┘ ││
  └──────────────────────────────────────────────────────────────────────────┘│
@@ -78,25 +85,27 @@ dance. Two spellings of the driver entry exist: the stable C `LLVMFuzzerRunDrive
 the mangled `fuzzer::FuzzerDriver` for clang 11 and earlier. `build.sh` picks by `nm`-probing the
 runtime archive; `native.c` is C either way, since the mangled name is simply declared `extern`.
 
-Failure handling follows **bolero**: the Lean callback prints the counterexample and returns `1`, and
-the bridge `abort()`s, so libFuzzer's signal handler saves the crashing input under
-`-artifact_prefix` and exits with its error code (77). Consequences worth knowing: `go : IO Unit` —
-the campaign's result is the exit code plus the printed report, not a value returned to the Lean
-caller (see "Limitations"); and `go` must be called once per process, because libFuzzer's driver is
-not re-entrant.
+Failure handling follows **bolero**: the Lean callback prints the counterexample and returns `1`,
+and the bridge `abort()`s, so libFuzzer's signal handler saves the crashing input under
+`-artifact_prefix` and exits with its error code (77). Consequences worth knowing: `goFuzz` returns
+only `IO Unit` — the campaign's result is the exit code plus the printed report, not a value
+returned to the Lean caller (see "Limitations"); and `goFuzz` must be called once per process,
+because libFuzzer's driver is not re-entrant.
 
 ### Build and instrumentation (`fuzz-run/build.sh`)
 
 Lean's default backend emits one C file per module under `.lake/build/ir/`, and SanitizerCoverage is
 a compile-time flag on that C. **Lake owns the closure and the scope.** `basalt-fuzz` is an ordinary
 `lean_exe`, so Lake derives the link closure from imports; the instrumentation scope is
-`-fsanitize=fuzzer-no-link` in the `moreLeancArgs` of the `Basalt` and `BasaltFuzz` libraries and of
-the executable root (`fuzzLeancArgs` in `lakefile.lean`). It is on only under `lake -R -Kfuzz=1`,
+`-fsanitize=fuzzer-no-link` in the `moreLeancArgs` of the `BasaltFuzz` library and of the executable
+root (`fuzzLeancArgs` in `lakefile.lean`), less the generator code `fuzz-run/ignorelist.lean` finds.
+`Basalt` is compiled at the same optimization level but uninstrumented: its code is the generators'
+and the interpretation's, never a target's. It is on only under `lake -R -Kfuzz=1`,
 which `build.sh` passes, or in a dependent that requires Basalt with the `fuzz` option: Lake
 compiles a library's C with that library's flags for any executable that links it, so an
-always-instrumented `Basalt` would break the link of every downstream executable (none of them
-supplies the libFuzzer runtime). That is every first-party object in the closure and nothing else:
-the Lean runtime and stdlib are linked uninstrumented, and so are Plausible's `Gen`/`Random` and
+always-instrumented library would break the link of every other executable that links it (none of
+them supplies the libFuzzer runtime). That is every target object in the closure and nothing else:
+`Basalt`, the Lean runtime and stdlib are linked uninstrumented, and so are Plausible's `Gen`/`Random` and
 SplitMix, which are the `--backend=plausible`/`io` PRNGs rather than code under test (coverage over a
 PRNG's mixing steps is noise in the feedback). Partial coverage still guides libFuzzer. A fuzz build
 of Basalt lives in `.lake/build-fuzz`, so it and an ordinary build never overwrite each other's
@@ -106,46 +115,42 @@ The live generator code is not in the module a reader would look in, which is wh
 *library* setting rather than a per-module one. A generator is polymorphic in its monad, so the copy
 that actually runs is a specialization emitted into the module that instantiates it — for every
 property here, the one holding the registry, `BasaltFuzzMain`. The generic copies left behind in
-`Basalt/Combinators.lean` are dead. Instrumenting `BasaltFuzz.+` and the root therefore already
-captures the live per-property code; what the `Basalt` library adds is the plumbing those
-specializations *call into* — `Basalt/Fuzz/`'s buffer reads, `Combinators.lean`'s loop bodies — which
-is what tells libFuzzer that a generator got one iteration further.
+`Basalt/Combinators.lean` are dead. Instrumenting `BasaltFuzz.+` and the root therefore captures the
+live per-property code, generators' specializations included, which is why those are left out by
+name ([below](#keeping-generator-code-out-of-the-signal)).
 
 `build.sh` supplies what Lake's declarative config cannot — this platform's libFuzzer runtime, its C++
 runtime, the compiled C bridge, and three post-link assertions. Each assertion guards a property
 whose violation leaves a *working* fuzzer that searches badly rather than a build error: no Mathlib in
 Lake's link response file, the instrumentation scope in both directions (every first-party object in
-that response file references `__sanitizer_cov_8bit_counters_init`; no dependency object does), and
+that response file outside `Basalt` references `__sanitizer_cov_8bit_counters_init`, or with an [ignore
+list](#keeping-generator-code-out-of-the-signal) defines only listed functions; no `Basalt` or
+dependency object does), and
 `LLVMFuzzerCustomMutator` still exported past `-Wl,-dead_strip`. The response file read is Lake's own,
 so the scope check covers exactly what was linked: `.lake/build-fuzz/ir/` additionally holds objects
 left behind by renamed modules, which enter no link and whose flags say nothing.
 
 ### What the instrumentation scope buys
 
-Instrumenting the `Basalt` library costs 25% throughput (137k runs/s against 181k on `bst-gen`) and is
-kept because two of the three length benchmarks lose decisively without it. Both binaries built from
-one source tree, trials interleaved between the arms so drift cannot land on one of them,
-`-len_control=0 -max_len=65536`, macOS arm64 (M-series):
+Leaving `Basalt` uninstrumented and the generators' specializations out
+([below](#keeping-generator-code-out-of-the-signal)) doubles throughput (3M runs of `bst-gen` in 16 s
+against 30 s) and leaves libFuzzer rewarding only what a property reaches. Against a build with
+`Basalt` instrumented, built from one source tree, trials interleaved between the arms and paired by
+seed, `-len_control=0 -max_len=65536`, Linux x86_64:
 
-| cell | budget | full scope | `Basalt` uninstrumented | |
+| cell | budget | `Basalt` instrumented | uninstrumented | uninstrumented, `long-n` marking its positions |
 |---|---|---|---|---|
-| `long-16` | 3,000 runs | **39.7%** ±2.0 | 25.8% ±1.8 | z = +5.1, p = 3e-7 |
-| `long-32` | 30,000 | 17.3% ±1.5 | 18.5% ±1.6 | z = −0.5, p = 0.60 |
-| `long-32` | 100,000 | 34.0% ±2.4 | 36.0% ±2.4 | z = −0.6, p = 0.55 |
-| `long-64` | 120,000 | **25.0%** ±2.5 | 9.3% ±1.7 | z = +5.1, p = 4e-7 |
-| `chain-2`/`-3`/`-4` pooled | 1,000 | 51.0% ±2.0 | 53.8% ±2.0 | z = −1.0, p = 0.33 |
+| `long-16` | 3,000 runs | 71.2% ±1.8 | 67.2% ±1.9 | 70.7% ±1.9 |
+| `long-32` | 30,000 | 95.8% ±0.8 | 84.8% ±1.5 | **100%** |
+| `long-64` | 120,000 | 90.0% ±1.7 | 67.0% ±2.7 | **100%** |
+| `chain-2`/`-3`/`-4` pooled | 500–1,200 | 42.9% ±1.2 | **46.6%** ±1.2 | 45.3% ±1.2 |
 
-600 trials per arm, except 300 for `long-64` and 400 for `long-32` at 100,000. Counters: 11,860 with
-the full scope against 4,493 without.
-
-`chain-n` comes out even, as its construction predicts — its guards are in `BasaltFuzz/Staged.lean`,
-instrumented either way — and that is also the control that says the `long-16`/`long-64` gaps are the
-scope rather than some other difference between the two builds. `long-32` is a dead heat at two
-budgets, so the effect is not monotone in the required length. Read the decisive rows, not a pattern
-across them: a *null* control (the same binary under two paths, `long-32` at 30,000 runs: 18.3%
-against 16.0%, z = +1.1) puts one cell's pass-to-pass spread near 1 SE, which is enough for a single
-pass at a single budget to invent a 2-SE effect.
-
+600 trials per arm, except 300 for `long-64`. `chain-n`, whose guards are its own, gains (z = −2.2,
+p = 0.02). `long-n` lost (`long-64`: z = +6.9) while its progress — one more element — was visible
+only in the generator's loop, which this scope takes away; a property's progress has to be in the
+property, and `long-n` now passes a branch of its own at each position (`Staged.reach`), after which
+it is found more often than before (`long-64`: z = −5.6). Its medians are now 2.9k, 10.5k and 23.7k
+runs, so the tables below measure `long-64` at 24,000.
 **The link closure must stay Mathlib-free.** A `#eval` runs generators in the interpreter, but a
 compiled executable links the native code of its entire import closure, and importing the `Basalt`
 umbrella reaches Mathlib through `Basalt.SPMF.Basic` — 1440 modules, against the dozen-odd
@@ -155,12 +160,58 @@ This is also why `Basalt/PlausibleGen.lean` imports `Plausible.Gen` and not the 
 whose tactic frontend and deriving handlers would join the link. `build.sh` asserts that no Mathlib
 object is linked.
 
+Another package's generators may not be able to avoid it: generators derived with their proofs (by
+Specimen, say) import the proofs' modules, and those import Mathlib. `FUZZ_ALLOW_MATHLIB=1` lets such
+an executable link Mathlib, uninstrumented like any dependency, so it costs size and start-up but not
+coverage: on a Cedar target with Specimen-derived generators, 149 MB uninstrumented and 33 ms to
+start. `basalt-fuzz` itself must stay Mathlib-free, and `build.sh` refuses the option there.
+
 Elaboration is a separate matter from linking. `BasaltFuzz` is a default target, so `lake build`
 type-checks both fuzz targets, and `BasaltTest/Fuzz.lean` additionally pins `BuggyBST`'s `genBST`
 against the proved one, which is how a drift becomes a build failure. Only `BasaltFuzzMain` is left
 out. A `lean_lib` target stops at `.olean`s, so the default build emits no C for these modules at
 all: the sancov compile and the native link happen only when `basalt-fuzz` is requested, and
 `lake build` needs no C toolchain and no libFuzzer runtime.
+
+### Keeping generator code out of the signal
+
+libFuzzer keeps an input when it reaches a feature no earlier input did, anywhere in the instrumented
+code, and a target's instrumented code would include the generators' specializations (the scope
+above). That is noise: the fuzzer keeps, and spends its mutations on, inputs that are new only in how
+the generator ran. Measured on an external target, a Cedar property drawing from generators that
+Specimen derives (validator soundness over a fixed schema, 10 minutes × 5 trials, Linux x86_64):
+excluding the generators took the counters from 766,876 to 84,288, fuzzing's throughput up 2.8×, and
+fuzzing's Cedar coverage relative to random from −167 edges to +123.
+
+`fuzz-run/build.sh` therefore always leaves out the generator code `fuzz-run/ignorelist.lean` lists.
+It reads the compiled declarations of the executable's root module and everything it imports, and
+lists, by exact symbol, each function that is
+- a generator's own code, a generator being a definition that binds `[Gen g]` or `[RandomChoice g]`
+  and returns something built on `g` other than a property (`PropM g α`), or an instance of a class
+  whose fields are all generators (Specimen's `BacktrackGenFor`);
+- a specialization of a generator or of any `Basalt` declaration (`<f>___at___<site>`), or a copy of
+  a function specialized for use in one;
+- reached from those and not from `main` (or an `@[export]`) without passing through them: code only
+  generators run, such as the checkers Specimen derives for them.
+
+The list is generated on each build, so it follows the code; `fuzz-run/obj/ignored.txt` lists what a
+build left out, and `FUZZ_SANCOV_IGNORELIST=<file>` adds to it. Both are clang's SanitizerCoverage
+ignore list, restricted to `fun:` entries with `*` as the only wildcard (so that `build.sh`'s check
+reads them exactly as clang does). The exclusion is by function because a generator's live code is a
+specialization in the module that instantiates it (above). It also drops `trace-cmp` in those
+functions, so their comparisons stay out of [`--cmp`](#planting-compared-values)'s table. Basalt's own
+libraries pass the list to clang (`ignorelistArgs`, `lakefile.lean`); a downstream package's lakefile
+appends `-fsanitize-coverage-ignorelist=$FUZZ_SANCOV_IGNORELIST` to its own fuzz flags. `build.sh`
+compiles from a copy named by the list's contents, since Lake's trace records the flag and not the
+file. Its scope check then accepts an uninstrumented first-party object only if every function it
+defines is on the list, and a caller's list that matches no first-party function is an error.
+
+On `basalt-fuzz` the list leaves out the 64 functions the measurements above were taken with, plus
+nine they left instrumented: `check` and `assume` specialized into two `BuggyBST` properties and a
+constant only `genBST` uses — none in `Staged`, whose benchmarks those are.
+
+Basalt's own code is never instrumented, as the root or as a dependency; on the Cedar target above,
+instrumenting it made no measurable difference (+149 edges against +123).
 
 ## Build
 
@@ -174,6 +225,10 @@ headers the C bridge needs, the C++ runtime, and which driver entry point to cal
 platform is likely to need nothing. Where a machine's toolchain defeats detection, put overrides in
 `fuzz-run/env.sh` (git-ignored, sourced first) — `env.example.sh` documents every knob.
 
+The same script builds another package's fuzz executable — one that requires Basalt and links
+`@fuzz-run/obj/link.rsp` as `basalt-fuzz` does — from that package's root; the variables it takes are
+documented at its head.
+
 If no toolchain-provided runtime is found — the macOS case, since neither Apple's clang nor Lean's
 vendored clang ships one — the build calls `get-libfuzzer.sh`, which builds the archive from
 compiler-rt's standalone `lib/fuzzer` source into `fuzz-run/vendor/` (a sparse ~1MB checkout, a few
@@ -182,8 +237,10 @@ seconds, once). Instrumentation itself needs nothing extra.
 ## Run
 
 ```bash
-fuzz-run/basalt-fuzz [--backend=fuzz|io|plausible] <property> [-runs=N] [-discard_ratio=N] [libFuzzer args...]
-fuzz-run/basalt-fuzz <property> [--grow]           # fuzz backend only, see below
+fuzz-run/basalt-fuzz [--backend=fuzz|io|plausible|io-cov|record|measure] <property> [-runs=N] [-discard_ratio=N] [libFuzzer args...]
+fuzz-run/basalt-fuzz <property> --truncate                 # fuzz backend only, see below
+fuzz-run/basalt-fuzz <property> --hybrid[=N]               # fuzz backend only: random first, see below
+fuzz-run/basalt-fuzz <property> --cmp [--no-literals]      # fuzz backend only: plant compared values
 fuzz-run/basalt-fuzz replay <property> <file>      # reproduce a saved input, no fuzzer
 ```
 
@@ -200,7 +257,8 @@ Properties (see `BasaltFuzzMain.lean` and `BasaltFuzz/`):
 | `bst-delete` | `delete` agrees with the list model `toList.erase` — never fails |
 | `bst-buggy-delete` | a `delete` that silently drops keys; the output is still a valid BST, so only the model comparison catches it |
 | `chain-2`/`-3`/`-4` | the staged microbenchmark — a bug behind `n` nested guards |
-| `long-16`/`-32`/`-64` | the mirror image: a run of `n` elements where each position accepts half the byte values, so what binds is the buffer's *length* — the benchmark for [Extending the buffer](#extending-the-buffer) |
+| `long-16`/`-32`/`-64` | the mirror image: a run of `n` elements where each position accepts half the byte values, so what binds is the buffer's *length* |
+| `needle`/`-2` | `n` 32-bit constants behind equalities, which only [`--cmp`](#planting-compared-values) finds |
 
 Useful libFuzzer flags: `-runs=N` (bounded campaign), `-max_len=N` (input size),
 `-artifact_prefix=./` (where crashing inputs are written), a positional dir for a seed/growing
@@ -208,9 +266,12 @@ corpus. The random backends read `-runs=N` from the same spelling, plus `-discar
 discard budget (`Basalt/PBT/Driver.lean`), and ignore the rest — under `fuzz`, libFuzzer owns the
 loop, so a discarded input is a `-1` return and neither budget applies.
 
-`--grow` is Basalt's own and is consumed before libFuzzer sees the command line; everything else is
-forwarded verbatim, and libFuzzer rejects a flag it does not know. It is off by default and measurement
-does not support turning it on ([Extending the buffer](#extending-the-buffer)).
+`--backend=`, `--truncate`, the [hybrid](#hybrid-campaigns) flags and
+[`--cmp`](#planting-compared-values) are Basalt's own and are consumed before libFuzzer sees the
+command line; everything else is forwarded verbatim, and libFuzzer rejects a flag it does not know. A
+`--` flag the chosen backend does not take is a usage error (`--backend=io --truncate` does not run
+as a plain random campaign); single-dash flags pass to every backend, which ignores those it does
+not read.
 
 ## Backends
 
@@ -222,13 +283,56 @@ guided fuzzer or under a plain random sampler; `--backend=` picks the interpreta
 | `fuzz` (default) | `Fuzz.FuzzGen` | libFuzzer's mutated byte buffer, guided by coverage |
 | `io` | `IO` | SplitMix (`ioGen`) |
 | `plausible` | `Plausible.Gen` | Plausible's `StdGen` |
+| `io-cov` | `IO` | SplitMix, as `io`, with each test's coverage counted as `fuzz` counts it: the control arm of a coverage comparison |
+| `record` | `Fuzz.RecordGen` | SplitMix, as a hybrid campaign's random rounds: random testing whose tests can be [logged](#measuring-what-a-campaign-generated) |
+| `measure` | `Fuzz.FuzzGen` | a [sample log](#measuring-what-a-campaign-generated), replayed test by test |
 
-All three come from one registry of `Basalt.PBT.Property` and share `Basalt.PBT`'s failure contract,
+All of them come from one registry of `Basalt.PBT.Property` and share `Basalt.PBT`'s failure contract,
 so their campaigns are directly comparable. Each backend is a `@[basalt_backend]` defined beside its
 interpretation, so `dispatch` offers every one `BasaltFuzzMain` imports without listing them. Every
 backend reads the same registry: a `Property` keeps its monad open, so no property or generator names
 a backend, and each backend's `Gen` instance follows by `inferInstance`. `replay` is fuzz-only,
 because a saved artifact *is* a `FuzzGen` byte buffer and has no meaning as a PRNG state.
+
+**Coverage over a campaign.** libFuzzer reports one campaign-wide edge count, which includes
+Basalt's own plumbing, and that differs between backends. With `BASALT_COV_OUT=<file>`, `fuzz` and
+`io-cov` write every edge of the instrumented code as `<offset> <first run>` at exit (`0`: never hit;
+the offset is from the executable base, so `nm` attributes it to a function), and `<file>.time` the
+elapsed milliseconds and the discards so far at every 1000th run: coverage as a function of tests and
+of time, restricted to whichever functions the comparison is about. Both read the same
+SanitizerCoverage counters of the same binary, cleared before each test: libFuzzer clears them for
+`fuzz`, and `io-cov` itself, in place of libFuzzer's loop, which a random campaign has no use for and
+would pay for in time.
+
+Three options keep a comparison fair. `io-cov` honours `-max_total_time=S` (`0`: no limit, as in libFuzzer), so a timed comparison
+stops every backend alike (a campaign killed from outside writes no dump). `BASALT_COV_ACCEPTED_ONLY=1`
+leaves a discarded test's edges out of the dump, so a property that rejects inputs is credited only
+with what its accepted ones reached; libFuzzer already ignores a rejected run's features in its search.
+And `fuzz-run/coverage-report.py BINARY COV…` turns dumps into curves restricted by function name
+(`--only`), with whole ignore lists left out (`--exclude-list`): generator code can drive the fuzzer
+and still be left out of what is reported.
+
+### Measuring what a campaign generated
+
+A campaign's verdict says whether it found a bug; measuring its inputs (how many distinct ones, how
+diverse, what each covered) is a separate run, so that a bug-finding campaign pays nothing for it.
+With `BASALT_SAMPLE_OUT=<file>`, a `fuzz` campaign (any mode) or a `record` campaign appends each test
+to `<file>` as the `FuzzGen` buffer that replays it, with its number, its time since start-up in
+nanoseconds and its outcome (the format is `encodeSample`'s, in `Basalt/Fuzz/SampleLog.lean`). A
+`fuzz` test is logged as the bytes its run read, so two inputs that differ only in unread bytes log
+the same buffer. `io` and `io-cov` draw from `IO`, which has no buffer, so random testing is logged
+through `record`, which draws the same way at `RecordGen` and records its draws as a buffer.
+
+`--backend=measure <property> -log=<file>` then replays a log in this instrumented binary, one test
+at a time, so every backend's inputs are measured by the same code: it reports how many replays
+agree with the logged outcome (all of them, for the log's own property), and with
+`-describe=<out>` writes `<number> <ns> <logged code> <replayed code> <message>` per test,
+tab-separated (codes `0` pass, `1` fail, `2` discard), the message being a failure's. With
+`BASALT_COV_OUT` the replay writes the coverage dump above, and with `BASALT_MEASURE_OUT=<out>`
+(either alone or both) each test's *trace*, the set of edges it hit with their hit-count buckets as libFuzzer counts
+them: `<out>` gets `<offset> <tests> <accepted tests> <distinct traces>` per edge hit, and
+`<out>.tests` each test's `<trace hash> <discarded>`, in order, from which distinct traces, rare
+edges and their curves over tests follow.
 
 ### How fast each backend finds a bug
 
@@ -277,126 +381,207 @@ trials is variance in a geometric distribution, not a distributional difference.
 argument for the interpretation-polymorphic design: the choice is per-bug, and it costs a flag rather
 than a rewrite.
 
-## Extending the buffer
+## Truncation
 
-A generator can ask for more bytes than the input has, and `readByte` gives it `0`. That keeps
-`choose` total, but it leaves the fuzzer with a blind spot: **the zeros are not in the input**, so no
-byte mutator can reach the positions that produced them. They become reachable only if some
-length-extending mutation happens to lengthen the input, and then they arrive random rather than `0`,
-discontinuously.
+`--truncate` cuts an input to the bytes its run read before libFuzzer mutates it, so that the
+mutation lands on bytes the run used (`basalt_truncate`, in `native.c`'s custom mutator). The cut
+input runs exactly as the uncut one did, since `byteAt` reads `0` past the end; the same idea is
+Zest's `gc()`. Only the input just run is cut: `Fuzzer::MutateAndTestOne` mutates one buffer in
+place for up to `-mutate_depth` (5) steps, running each, so a mid-chain input is the run that just
+happened, while the input a chain starts from comes from the corpus with no run at hand. The run
+report counts the inputs cut and the bytes each lost on average.
 
-`--grow` attempts to close the gap by materializing the zeros *before* mutating. It is **off by
-default**, because measurement does not support it helping — read [How much growth
-helps](#how-much-growth-helps) before building on this. The run reports how far it overshot
-(`FuzzResult.deficit`), `basalt_fuzz_note_deficit` hands the count to the C side, and the next time
-`LLVMFuzzerCustomMutator` is called on those same bytes it appends that many zeros and then mutates
-the extended buffer. Zeros are what make the extension free of meaning — reading past the end yields
-`0`, and reading a stored `0` yields `0` — so the buffer that gets mutated decodes to exactly the
-value the short one did, and its tail is a real region libFuzzer's suite can reach. Four things
-about it are worth knowing:
+It is off by default because it cuts both ways. Where progress means getting the frontier byte's
+*value* right (`chain-n`: the run stops at the first wrong byte), a dead tail only dilutes the
+mutations. But the tail is dead only for the run that happened: once a mutation changes an earlier
+byte the run reads on into it, and where progress means a *longer* run (`long-n`: it ends at a
+terminator), the tail is the material the next run needs. `fuzz-run/compare-settings.sh`, 300 campaigns
+per cell, `-len_control=0 -max_len=65536`, Amazon Linux 2023 x86_64:
 
-- **It is necessarily run → observe → grow-and-mutate.** The mutator cannot be asked for bytes
-  mid-run: `Data` is immutable while the callback is on the stack, and by the time libFuzzer calls the
-  mutator no generator is in flight.
-- **Growth requires an exact match on the bytes that ran short**, which is why `native.c` keeps a
-  *copy* of the starved input rather than a deficit counter. `Fuzzer::MutateAndTestOne` (verified
-  against llvmorg-22.1.8) mutates one buffer in place for up to `-mutate_depth` (5) iterations, so a
-  mid-round mutator call is on exactly the bytes that just ran — but iteration 0 of every round
-  follows `ChooseUnitToMutate` and a `memcpy` of an arbitrary corpus unit, where the previous run's
-  deficit belongs to a buffer that is already gone. Extending *that* one would be harmful rather
-  than merely wasteful: its tail is a region its own generator never asked for, so a mutation
-  landing there dilutes the input for nothing. The size test rejects almost all of those on one
-  integer compare, and the `memcmp` runs only when the sizes agree. Measured on `long-16`, growth
-  fires on ~94% of starved runs, so the round-boundary case it declines is the small one.
-- **The append is end-anchored, and nothing holds it afterwards.** libFuzzer's own `Mutate_CopyPart`
-  also extends a buffer, but it inserts at a random offset, which re-aligns every subsequent `choose`
-  and scrambles the whole generated value. Appending leaves every existing draw meaning exactly what it
-  meant, so a run that reached stage `k` still reaches stage `k`. The mutation that follows may erase
-  the tail it was just handed; that is intended — one growth makes the position exist, it does not
-  legislate the result.
-- **`-max_len` is the ceiling on how large a structure can be built**, so `--grow` raises it when you
-  pass none (libFuzzer's own default derives it from the seed corpus, which is 4096 at a cold start;
-  `splitFlags` in `Basalt/Fuzz/Runner.lean` sets the replacement). A run that wants more bytes at the
-  cap is counted and reported as `at the -max_len cap`.
+| property | budget | off | `--truncate` |
+|---|---|---|---|
+| `chain-2` | 500 runs | 26.3% ±2.5 | **37.3%** ±2.8 |
+| `chain-3` | 1,000 | 46.7% ±2.9 | **64.0%** ±2.8 |
+| `chain-4` | 1,200 | 50.3% ±2.9 | **72.3%** ±2.6 |
+| `long-16` | 3,000 | **70.7%** ±2.6 | 59.0% ±2.8 |
+| `long-64` | 24,000 | **51.3%** ±2.9 | 36.7% ±2.8 |
 
-What growth cannot do is make the extended form *the* corpus entry: libFuzzer's corpus admission rule
-rejects an equivalent-but-longer input ([Limitations](#limitations-and-future-work)). A starved input
-stays in the corpus in its short form, and growth only biases the mutations made of it while it is the
-buffer in hand. This is the setting's real limit, not an implementation gap.
+On three real targets (Cedar, lean-mc and Strata; the BasaltBench repository) it made no significant
+difference to coverage or to injected faults found.
+
+**Why the buffer is not extended instead.** A run that reads past the end gets zeros that are not in
+the input, so no byte mutation reaches the positions that produced them. Materializing them before
+mutating was measured not to help — on `long-16`/`-32`/`-64` (before `long-n` marked its positions),
+31.4% found against 28.2% with it, 1,800 trials — because a zero is a stopping value for most decoders (the first branch of
+a `frequency`, an empty structure), so growth plants the value the generator least wants at the
+frontier, where libFuzzer's own insertion would have put a random byte; and libFuzzer cannot keep the
+extended form as the corpus entry ([Limitations](#limitations-and-future-work)).
 
 Defining a custom mutator has two consequences libFuzzer imposes: it *replaces* the default mutation
-suite for the whole campaign (hence the `LLVMFuzzerMutate` delegation on every other path), and it
-makes libFuzzer drop its `-len_control` length ramp. With `--grow` off there is no length decision for
-the mutator to make, so `splitFlags` puts libFuzzer's own default ramp back, leaving the default
-campaign the one measured in the backend table above. An explicit `-len_control=N` always wins, which
-is how the two settings below are compared under one length regime.
+suite for the whole campaign (hence the `LLVMFuzzerMutate` delegation), and it makes libFuzzer drop its
+`-len_control` length ramp. Basalt keeps the ramp off and raises `-max_len` to 64 KB (`withDefaults`,
+`Basalt/Fuzz/Runner.lean`), so an input can grow as long as its generator reads; an explicit flag
+always wins. The ramp holds mutations to a few bytes until short inputs stop finding anything; at the
+budgets of the table above, 300 campaigns per cell, it makes no difference:
 
-### How much growth helps
-
-Not measurably, which is why it is off by default. The data below is the reason, and it is worth
-reading before trying to improve the mechanism, because the obvious explanations are not the ones that
-survived a measurement.
-
-**Runs-to-first-counterexample cannot settle this, and that is a result in itself.** It is the natural
-metric and `MODE=median fuzz-run/compare-grow.sh` still reports it, but the distribution is heavy-tailed
-enough that repeated passes over *the same binary* disagree in sign. Read the reversal, not the
-levels:
-
-| property | 15 trials (off / grow) | 61 trials (off / grow) |
-|---|---|---|
-| `long-16` | 3,432 / **2,998** | **2,840** / 3,187 |
-| `long-32` | **30,085** / 56,867 | 37,923 / **30,611** |
-| `long-64` | **61,704** / 121,990 | 151,136 / **93,615** |
-
-Every property reverses. The 15-trial pass says growth loses 2x at 32 and 64; the 61-trial pass says it
-wins 1.2x and 1.6x. Any conclusion drawn from a table of this shape is a coin flip.
-
-**So `compare-grow.sh` measures a success rate at a fixed run budget instead.** That is a binomial:
-its error bar is `sqrt(p(1-p)/n)`, and two cells are directly comparable. The budgets are fixed in
-`compare-grow.sh`, and both cells of a row run the same budget. 300 trials per cell, macOS arm64
-(M-series), `-len_control=0 -max_len=65536` for both:
-
-| property | budget | `--grow` off | `--grow` |
+| property | budget | no ramp (the default) | `-len_control=100` |
 |---|---|---|---|
-| `long-16` | 3,000 runs | **46.7%** ±2.9 | 35.3% ±2.8 |
-| `long-32` | 30,000 | 21.3% ±2.4 | 20.0% ±2.3 |
-| `long-64` | 120,000 | 26.3% ±2.5 | **29.3%** ±2.6 |
+| `chain-3` | 1,000 runs | 46.7% ±2.9 | 47.3% ±2.9 |
+| `chain-4` | 1,200 | 50.3% ±2.9 | 51.7% ±2.9 |
+| `long-16` | 3,000 | 70.7% ±2.6 | 73.3% ±2.6 |
 
-**Pooled over all 1,800 trials: 31.4% without growth against 28.2% with it — 3.2 points worse,
-z = 1.4, p = 0.15.** Only `long-16` is decisive on its own, and `long-64` falls the other way, so what
-the data supports is "no benefit", with the penalty attributable to `long-16` alone.
+It cost `long-16` most of its success (62.3% against 24.3%) while that benchmark's progress was
+visible only in generator code, where a length is new coverage only once the input is long enough to
+show it.
 
-**What penalty there is is attributable to the zeros, not to the appending.** Filling the extension
-with mutator-chosen bytes instead of zeros erases it: with that fill, `long-32` at 30,000 runs scored
-50.3% without growth against 50.0% with — a dead heat. Read the difference, not the level. Two things
-follow, and
-together they are the answer to "can the buffer be extended in a way libFuzzer benefits from":
+**Bound a recursive generator's depth.** Without a ramp nothing holds inputs short, and coverage
+rewards a bigger term — it reaches more hit-count features — so a generator whose recursion only the
+bytes end (a `frequency` with a recursive branch and no fuel) builds terms as large as `-max_len`
+allows, and its tests slow by an order of magnitude. A fuel that bounds the depth, drawn or fixed,
+keeps what a run reads bounded however long the input grows; past that, extra bytes are a tail no
+run reads, which costs nothing.
 
-- **Zero is neutral to the fuzzer but not to the decoder.** For `propLong`, `0` *is* a terminator, so
-  materializing the deficit plants a guaranteed-stopping byte at exactly the frontier position — the
-  one place where libFuzzer's own `InsertByte` would have put a random byte with a 50% chance of
-  *extending* the run. This generalizes badly: in most generators `0` is the stopping or smallest
-  choice (the first branch of a `frequency`, the empty structure from a size draw), so zero-extension
-  systematically installs the value the generator least wants at the position that matters most.
-  Semantics-preserving for the run that already happened is not the same as informative for the
-  mutation that follows.
-- **The deficit carries no information libFuzzer lacks.** Its length mutators already extend inputs,
-  and they choose the byte value at least as well. Knowing the exact demanded length would buy
-  something only if extending to it *stuck* — and that is precisely what the corpus admission rule
-  forbids ([Limitations](#limitations-and-future-work)). Absent that, growth is a worse-informed
-  version of a mutation libFuzzer already makes, which is why the neutral-fill variant lands exactly
-  on the baseline.
+## Hybrid campaigns
 
-`long-n` is built so that *length* is the binding constraint: each position accepts half the byte
-values, so the value of any single byte is cheap to find and what is expensive is having a byte there
-at all (`BasaltFuzz/Staged.lean`). That is the only shape this setting can separate — a property
-whose generator always fits inside its buffer reads nothing past the end, reports no deficit, and runs
-the identical campaign either way. `--grow` therefore costs nothing to leave on for a property that
-never runs short, and the `starved` count in the run report is how you tell which case you are in.
+Random generation and coverage-guided mutation win at different budgets and on different bugs: random
+covers breadth cheaply and finds shallow bugs first, and the fuzzer gets behind guards random cannot
+stumble through. A *hybrid* campaign runs both in one libFuzzer loop: random first, then fuzzing seeded
+with the random tests that reached new coverage, and, under `--hybrid`, back and forth.
 
-None of this proves the idea cannot work, and the setting is kept so it can be re-measured: run
-`fuzz-run/compare-grow.sh` in both modes after any change to the mechanism, and read a median table
-only against the reversal above.
+| flag | meaning |
+|---|---|
+| `--hybrid` | switch in both directions by stale effort (below) |
+| `--hybrid=N` | switch once, to fuzzing, after `N` random tests: a fixed warm-up, for comparison |
+
+Every round's tests count against the one `-runs` budget, so a campaign is the same length either way.
+When a random round's finds are handed to libFuzzer they keep their full recorded length, since no
+campaign ramps the length ([Truncation](#truncation)). A ramp asked for with `-len_control`
+also cuts a seed longer than its limit as it is handed over; on the real targets the BasaltBench
+repository measures (Cedar, lean-mc, Strata), it made no significant difference to a hybrid
+campaign.
+
+**A random find has to become a libFuzzer input.** A random round samples each choice from SplitMix,
+as `IO` does, at `RecordGen` (`Basalt/Fuzz/Record.lean`), which also writes bytes that `FuzzGen`'s
+`choose` decodes back to that choice, picked at random among those that do, so that a seed's bytes
+look random to libFuzzer's mutations (`recordDraw`). The buffer is exactly as long as the run read.
+Running `FuzzGen` on random bytes instead would bias the choices (one byte modulo 200 makes `0..55`
+twice as likely as `56..199`), and it needs a length fixed in advance: a buffer too short reads as
+zeros, one too long carries a dead tail. `readNat_recordDraw` proves the decoding per draw; that a
+whole run replays is a free theorem of the generator's polymorphism, which `BasaltTest/Fuzz.lean`
+pins.
+
+**One loop, two modes.** In a random round the callback (`runOneRandom`, `Runner.lean`) ignores
+libFuzzer's buffer, runs the property at `RecordGen`, and returns `-1`, so libFuzzer neither keeps
+the input nor records its features (`basalt_hy_random_test`, `native.c`). The bridge checks the test
+for new coverage itself (`basalt_hybrid_judge`), by libFuzzer's notion of a feature: an edge and its
+hit-count bucket. A *find* is a test that reached a feature no earlier test of either mode did. On
+the switch to fuzzing (`basalt_hy_switch`) the round's finds are reduced by greedy set cover over
+the features that round discovered (`Basalt/Fuzz/Cover.lean`, which proves the cover reaches all of
+them; admission one test at a time cannot drop a seed a later one subsumes), and the custom mutator
+hands them to libFuzzer one per call (`basalt_hy_mutate`), so each enters the corpus by libFuzzer's
+own rule. When fuzzing hands back to random, libFuzzer's corpus stays in memory, and the next
+fuzzing round resumes from it with the new finds added (libFuzzer has no call to empty it).
+
+**The stale rule** (`basalt_hy_step`) ends a round, in either mode, once it has gone `E` tests
+without a find, and never before 256 tests (`BASALT_STALE_FLOOR`). `E = L̄ · ln L̄`
+(`basalt_stale_effort`), `L̄` the finds' mean length in bytes: libFuzzer's mutations land at random
+positions, so touching each of an input's `L̄` bytes once takes about `L̄ · ln L̄` of them (the
+coupon collector's bound). Fuzzing spends that on every corpus input, so its `E` is multiplied by
+the number of finds, which stands in for the corpus's size (libFuzzer exposes no corpus API; finds
+somewhat overstate it, which only makes fuzzing judged a little more patiently). Each mode is judged
+by its own effort since its round began, never by its rate against the other's, since each inherits
+most of its coverage from the other. Nothing in the rule depends on the budget, so it works the same
+without `-runs`. Its cost is the floor: on a target where random finds nothing, every random round
+still runs its 256 tests.
+
+**Measured.** `fuzz-run/compare-settings.sh`, 300 campaigns per cell, Amazon Linux 2023 x86_64,
+`-len_control=0 -max_len=65536` throughout:
+
+| property | budget | fuzzing only | `--cmp` | `--hybrid` | `--hybrid --cmp` | `--hybrid=100` |
+|---|---|---|---|---|---|---|
+| `chain-3` | 1,000 runs | 46.7% ±2.9 | **94.7%** ±1.3 | 87.0% ±1.9 | 94.3% ±1.3 | 62.3% ±2.8 |
+| `chain-4` | 1,200 | 50.3% ±2.9 | **95.0%** ±1.3 | 83.0% ±2.2 | 89.0% ±1.8 | 67.7% ±2.7 |
+| `long-16` | 3,000 | 70.7% ±2.6 | 70.0% ±2.6 | 60.3% ±2.8 | 58.7% ±2.8 | **78.7%** ±2.4 |
+
+`chain-n`'s first guard is a uniform 1-in-256 byte, which random hits at exactly that rate while
+libFuzzer, starting from an empty input, must first insert a byte and get its value right: random banks
+the first stage and hands over a seed already past it. `long-16` is the cost of the floor: random never
+reaches a long run, and every random round still takes 256 tests, so the modes alternate and random
+takes a large share of a small budget. These benchmarks put one bug behind nested guards, so they
+measure depth, not the breadth a hybrid is for; the BasaltBench repository measures that, on proved
+generators driving Cedar, lean-mc and Strata.
+
+Three consequences. A counterexample found in a random round is written as `crash-random-<n>` under
+`-artifact_prefix` and replays like any other artifact, because it *is* a `FuzzGen` buffer; the
+bridge exits past libFuzzer's exit hook, which would otherwise save the buffer in hand — not that
+test's input — as the crash. Whether a random test reached new coverage is checked on the code that
+runs then, which includes the generator's `RecordGen` specialization rather than its `FuzzGen` one;
+libFuzzer checks each seed again when it is handed over, so the cost is keeping seeds a `FuzzGen`
+run would not have, never losing one it would, though those finds also count toward the stale rule's
+`E`. And the budget is in tests, not time: a random test is cheaper than a fuzzing one, which
+`-max_total_time` does not see.
+
+## Planting compared values
+
+A guard `x == K` on a drawn value gives coverage nothing to climb: no branch separates a near miss,
+so a 32-bit `K` costs a blind search `2³²` tests. libFuzzer's answer is to watch the program's
+comparisons (`trace-cmp`) and write one operand where the other was (`Mutate_AddWordFromTORC`). That
+does not reach a Basalt generator unaided, for two reasons. libFuzzer writes the word into bytes, and
+`choose` reduces bytes modulo its range, so the bytes that hold `K` do not decode to `K`. And Lean's
+`lean_nat_eq`/`_lt`/`_le` compare *tagged* scalars (`2n+1`), so the compare libFuzzer sees is not
+against `K` at all (only boxed `Nat`s above the scalar range reach the uninstrumented
+`lean_nat_big_*`).
+
+`--cmp` is that mutation at the level of draws. Every run records its draws' ranges
+(`FuzzState.trace`), each as two *varints* (`lo` and `hi - lo`, seven bits to a byte with the high
+bit marking that another byte follows, as in LEB128), so two bytes for most draws; where a draw's
+bytes start and the value they decode to follow from the input (`decode`, in
+`Basalt/Fuzz/Encoding.lean`, which proves it agrees with the run). A plant needs the draws of the
+input being mutated: the last run's, when libFuzzer mutates the input it just ran, or else those a
+cache keeps for each input that reached a feature new to libFuzzer, which is what libFuzzer keeps in
+its corpus (`basalt_trace_of`; the cache stops growing at 256 MB, and the run report says how many
+it turned away). On 1 in 14 of the custom mutator's calls (`basalt_cmp`), beside libFuzzer's own 13
+mutations, it takes a pair `(A, B)` the program compared and writes `B` (or `B ± 1`, as libFuzzer
+does) into a draw whose decoded value is `A`, falling back to any draw whose range admits it. The
+write is exact: `v - lo` big-endian in the draw's own bytes, which `drawStep` decodes back to `v`
+(`plant`, proved in the same module), and the run report counts the plants the next run decoded as
+planted (`basalt_cmp_after`). The pairs come from:
+
+- the `trace-cmp` hooks of the instrumented code, wrapped at link time (`--wrap`; GNU ld only, so on
+  macOS this source is empty), a tagged pair also kept untagged. Basalt's own code is built without
+  them (`lakefile.lean`): a `bst-insert` test makes 1,561 comparisons with them and 630 without, and
+  leaving them out is both faster and better (below);
+- Lean `Nat` comparisons: `Basalt/Fuzz/nat_hook.h` is force-included into the fuzz targets
+  (`lakefile.lean`; not Basalt's own code, whose comparisons only crowd the table) and hands the
+  *untagged* operands of `lean_nat_eq` and its kin to the bridge, and on to libFuzzer's own table of
+  recent compares;
+- the target's own `Nat` literals (`harvested_literals%`, `Basalt/Fuzz/Literals.lean`), unpaired, so
+  they take the fallback. `--no-literals` drops them.
+
+A value whose plant reached a new feature is kept, and a third of the picks reuse one, as libFuzzer's
+persistent auto-dictionary does. A code-under-test dependency gets the `Nat` hook by adding
+`-include "$BASALT_NAT_HOOK"` to its own C flags when `build.sh` sets that variable.
+
+**Measured.** The needles, 20 trials each at up to 200,000 tests, `-len_control=0 -max_len=65536`,
+median tests to the find (every trial found it; without `--cmp`, none is found in 5M tests):
+
+| setting | `needle` | `needle-2` |
+|---|---|---|
+| `--cmp` | 160 | 2,047 |
+| `--cmp --no-literals` | 119 | 871 |
+| `--hybrid --cmp` | 483 | 4,600 |
+
+Built with `trace-cmp` in Basalt's own code too, `--cmp` needed a median of 451 and 4,723 tests for the
+needles (30 trials) and found `chain-3` and `chain-4` in 81% and 88% of campaigns, against 93% and 96%
+without; fuzzing alone found them as often either way.
+
+With the literals off, the needles are found from comparisons at run time alone, `needle-2`'s second
+constant `0xDEADBEEF + 1` included, which no literal states. On `chain-n`, whose guards compare
+against the literal `7`, `--cmp` raises the share of campaigns that find the bug, and on `long-16`,
+which has nothing to plant, it costs nothing ([Hybrid campaigns](#hybrid-campaigns) has the table).
+`--cmp` costs throughput in proportion to a test's draws against its other work, most of it the
+tracing and the feature read that decides whether to cache an input's trace: 27% on `bst-insert`
+and 28% on `bst-gen`, whose tests take microseconds, and less where a test does more per draw.
 
 ## What a run looks like
 
@@ -406,15 +591,14 @@ state, not a buffer.
 
 ```
 $ fuzz-run/basalt-fuzz bst-buggy-insert -runs=2000000 -artifact_prefix=./
-[basalt] starting libFuzzer campaign (grow=false, [-runs=2000000, …, -len_control=100])
-[basalt] -len_control=100 is explicit and overrides libFuzzer's "Disabling -len_control by default"
+[basalt] starting libFuzzer campaign ([-runs=2000000, …, -len_control=0, -max_len=65536])
 ...
 *** BASALT PROPERTY FAILED ***
 counterexample : (BuggyBST.Tree.node (...leaf) 1 (...leaf), 1)
 input bytes    : [239]
 runs           : 18 (0 discarded)
 buffer         : 1 bytes, 3 short
-[basalt] runs 18, starved 10 (max deficit 3 B) [--grow off]
+[basalt] runs 18, starved 10 (max deficit 3 B)
 ==...== ERROR: libFuzzer: deadly signal
 artifact_prefix='./'; Test unit written to ./crash-<sha1>
 ```
@@ -422,12 +606,11 @@ artifact_prefix='./'; Test unit written to ./crash-<sha1>
 The counterexample (`Repr`-rendered, hence fully qualified) is a *valid* BST plus a key it already
 contains; `insertBuggy` lacks the equal-key guard, so it duplicates the key and breaks the invariant.
 
-The `buffer` row and the `[basalt] runs …` line are the [Extending the
-buffer](#extending-the-buffer) report: this input asked for 4 bytes and got 1, and 10 of the 18 runs
-went short. The `[basalt]` line comes from C, on stderr, and is printed at both exits (here past
-`abort()`; on the `-runs`-exhausted path from an `atexit` handler). libFuzzer's own `MS:` lines end
-in `Custom-` in every campaign, `--grow` or not, because the mutator is linked unconditionally and
-delegates.
+The `buffer` row says this input asked for 4 bytes and got 1, and the `[basalt] runs …` line that 10
+of the 18 runs went short (under `--truncate` it also counts the inputs cut). The `[basalt]` line comes
+from C, on stderr, and is printed at both exits (here past `abort()`; on the `-runs`-exhausted path
+from an `atexit` handler). libFuzzer's own `MS:` lines end in `Custom-`, because the mutator is linked
+unconditionally and delegates.
 
 ### Consuming the artifact
 
@@ -445,25 +628,16 @@ This re-runs the property on those bytes (no fuzzer), re-deriving and re-printin
 counterexample — drop the `crash-<sha1>` file into a regression directory as a fixture.
 
 The bytes alone are the whole reproduction, and replay takes no flag: zero-extension is a property of
-`readByte`, not a campaign setting, so an artifact means the same thing however it was produced —
-including one grown by `--grow`, which is already whatever length the failing run read.
+`byteAt`, not a campaign setting, so an artifact means the same thing however it was produced.
 
 ## Writing a fuzz target: what coverage guidance can and cannot see
 
-Coverage guidance is driven by **branch/structure** coverage, not by guessing wide scalars. Do not
-put a demo bug behind a magic-value `Nat` equality: a 32-bit needle (`x == 0xDEADBEEF` over
-`chooseNat 0 4294967295`) is not found in 5M runs, with or without `-use_cmp`. Design bugs to be
-reachable via new *branches* instead — like the equal-key arm of `insertBuggy`, or `chain-n`'s
-nesting — which the fuzzer explores well.
-
-The reason is worth stating precisely, because the obvious explanation is wrong. `lean_nat_eq`/`_le`
-are `LEAN_ALWAYS_INLINE` with a small-scalar fast path, so they *do* inline into instrumented code
-and *do* emit `-trace-cmp` hooks (`__sanitizer_cov_trace_const_cmp8` is present in the BST object
-file). But the value the hook observes is a **tagged** Lean scalar, `2*n+1` — comparing
-`0x1BD5B7DDF`, not `0xDEADBEEF` — so the literals libFuzzer harvests into its table of recent
-compares never match the bytes `choose` reads out of the input buffer. The signal fires and is
-useless. (Only boxed `Nat`s above the scalar range reach the genuinely uninstrumented
-`lean_nat_big_*` in `libleanshared`.)
+Coverage guidance is driven by **branch/structure** coverage, not by guessing wide scalars. A bug
+behind a magic-value equality (`x == 0xDEADBEEF` over `chooseNat 0 4294967295`) is not found in 5M
+runs by coverage alone, and libFuzzer's own `-use_cmp` does not help, for the reasons in [Planting
+compared values](#planting-compared-values); `--cmp` finds it in hundreds. Without `--cmp`, design bugs
+to be reachable via new *branches* — like the equal-key arm of `insertBuggy`, or `chain-n`'s nesting
+— which the fuzzer explores well.
 
 ## Platforms
 
@@ -502,9 +676,10 @@ needs. `libstdc++` is not on the default link path either. `env.example.sh` carr
 **Amazon Linux 2023 (x86_64, clang 22 / `compiler-rt22`).** The current-Linux case: `dnf install
 clang22 compiler-rt22`, Lean via `elan`, and no `env.sh` at all. glibc 2.34 is new enough for Lean's
 vendored clang, so no `LEAN_CC` wrapper; its runtime, in the per-triple dir, is used when its major
-matches Lean's clang. The from-source fallback also works here, which is why
-`get-libfuzzer.sh` compiles `-fPIC` unconditionally (`leanc` links a PIE, and a non-PIC runtime
-object fails with `relocation R_X86_64_32 cannot be used against local symbol`).
+matches Lean's clang, and otherwise the from-source fallback builds one with the versioned
+`clang++-22`. That fallback is why `get-libfuzzer.sh` compiles `-fPIC` unconditionally (`leanc` links
+a PIE, and a non-PIC runtime object fails with `relocation R_X86_64_32 cannot be used against local
+symbol`).
 
 **A newer-glibc caveat**, hit on Ubuntu 24.04 (glibc 2.39) rather than on AL2023: glibc ≥ 2.38
 redirects `strtol`/`strtoul` to the ISO C23 symbols `__isoc23_strtol`/`_strtoul`, which the runtime
@@ -520,24 +695,12 @@ it.
 
 ## Limitations and future work
 
-- **One deficit, appended at the end.** The signal is a single count of unmet demand, so a generator
-  that went short *in the middle* of a structure gets its bytes at the end anyway, where a later draw
-  reads them. Anchoring at the end is what keeps every earlier draw's meaning fixed
-  ([Extending the buffer](#extending-the-buffer)), so a per-draw record would have to buy its
-  precision back some other way — most likely a length-prefixed encoding, which is a different
-  interpretation, not a tweak to this one.
-- **Growth is not measured to help, and cannot be undone.** It is off by default because the trials
-  in [How much growth helps](#how-much-growth-helps) find no benefit from it, and what penalty there is
-  traces to zeros being stopping values for most decoders rather than to the appending itself. It is
-  also one-way: growth is capped at `-max_len`, a run blocked by the cap is only counted, and nothing
-  shrinks a buffer that grew past what the property needs — that is libFuzzer's corpus minimization,
-  which never runs on a growth path it found no features for.
 - **A starved corpus entry cannot be canonicalized.** `Fuzzer::RunOne` admits an input only on new
   features; `Corpus::AddFeature` counts a feature new only if unseen or carried by a *smaller* input;
   `Corpus.Replace` requires the replacement to be smaller; and `RereadOutputCorpus` applies the same
   rule to files dropped into the corpus directory. An equivalent-but-longer input is therefore
   unreachable by every route libFuzzer offers, so an interesting-but-starved entry keeps its ghost zeros
-  for the life of the campaign and `--grow` can only bias mutations of it while it is in hand. Doing
+  for the life of the campaign, and extending it can only bias mutations of it while it is in hand. Doing
   better needs a hook libFuzzer does not have — AFL++'s `afl_custom_queue_new_entry` rewrites a saved
   queue entry, and JQF/Zest grows the input mid-run and saves the grown form, both because they own the
   scheduling loop. Inside libFuzzer the way out is not a better mutator but a different encoding: a
@@ -547,11 +710,9 @@ it.
   values map to the same value (2²⁴ words per outcome over `chooseNat 0 255`), so most mutations of
   that word change nothing the property can see. Whatever replaces it must keep the tight
   bytes → choice map.
-- **A `trace-cmp`-friendly choice encoding.** Modulo reduction could give way to a comparison-exposing
-  encoding (bolero's Lemire scaling), but note the binding constraint measured above is *tagging*,
-  not instrumentation scope: an encoding change alone will not help unless the compared value and the
-  buffered bytes agree, e.g. by comparing on `UInt32`/`UInt8` before widening to `Nat`.
-- **No in-process campaign result.** A failure `abort()`s, so `go` cannot return a `TestOutcome`;
+- **`--cmp` sees 4- and 8-byte comparisons only.** The 1- and 2-byte, `switch` and `memcmp`/string
+  hooks are not wrapped, so a constant compared that way is planted only if it is a harvested literal.
+- **No in-process campaign result.** A failure `abort()`s, so `goFuzz` cannot return a `TestOutcome`;
   FuzzChick shows the trade-off, which is that you can return a value only if you own the loop. The
   clean way to have both is a subprocess model: a Lean parent spawns a libFuzzer child that aborts
   like bolero, and reconstructs a `TestOutcome` from the child's exit code, artifact, and stderr.
@@ -570,6 +731,22 @@ it.
   first: the shared `Tree` must be monomorphic or the fuzz side must instantiate it, and `isBST` has
   to exist in both a `Prop` form for the proofs and a `Bool` form for the property (a `decide`
   bridging lemma is the tidy version).
+- **A hybrid's random rounds run inside libFuzzer's loop.** Each random test is a libFuzzer callback
+  that ignores its buffer, so it pays for the loop and the buffer copies that `io-cov` avoids: a
+  random-round test measured about 2.5× an `io-cov` test on `bst-insert`, and about 10% more on Cedar,
+  whose tests do more work. Only the first round could run outside the loop, in an `io-cov`-style
+  loop at `RecordGen` before `basalt_fuzz_go` starts the driver: libFuzzer's driver can be entered
+  only once per process, so every later round must be callbacks. That adds a second path for random
+  rounds and has to carry the stale rule's state into the loop.
+- **The novelty check duplicates libFuzzer.** A random round reads the counters into features and
+  marks them itself (`basalt_hybrid_judge`), because libFuzzer has no call that says whether an input
+  reached something new; that is about a quarter of a random-round test on `bst-insert`, and 1% on
+  Cedar. An engine whose state is open to the mutator (AFL++'s `afl_state_t`) would remove it.
+- **Fuzzing hands back to random with its corpus intact.** Flushing the corpus at the switch back, so
+  that the next fuzzing round starts from the random round's seeds alone, is untested: libFuzzer has
+  no call that empties its corpus, so it would need a different engine or a restart of the driver.
+- **`RecordGen`'s bytes are written with powers of 256.** Writing them with shifts measured about 6% faster
+  on `bst-insert`'s random rounds; `readNat_recordDraw` would need its `pushBE` lemmas restated.
 - **Narrower instrumentation, other engines.** The scope is per *library*, so the choice above is
   all-or-nothing for `Basalt`: a target that wanted its plumbing uninstrumented (for the 25% of
   throughput) while keeping it for a length-bound generator cannot have both from one `-Kfuzz`

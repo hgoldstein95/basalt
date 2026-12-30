@@ -130,7 +130,7 @@ theorem LfpIsOne.ranking {T : (ι → ℝ≥0∞) → (ι → ℝ≥0∞)}
     by_contra hne
     have hsum : (⊤ : ℝ≥0∞) ≤ φ i / ε := by
       calc (⊤ : ℝ≥0∞) = ∑' (_ : ℕ), d i := (ENNReal.tsum_const_eq_top_of_ne_zero hne).symm
-        _ ≤ ∑' k, A^[k] (fun _ => 1) i := ENNReal.tsum_le_tsum fun k => hd_le k i
+        _ ≤ ∑' k, A^[k] (fun _ => 1) i := tsum_le_tsum fun k => hd_le k i
         _ ≤ φ i / ε := hA.tsum_iterate_le φ hε.ne' hε_top hdrift i
     exact (ENNReal.div_lt_top (hφ_top i) hε.ne').ne (top_le_iff.mp hsum)
   exact le_antisymm (hc i) (tsub_eq_zero_iff_le.mp hd0)

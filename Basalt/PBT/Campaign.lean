@@ -33,11 +33,16 @@ structure CampaignReport where
 /-- Run `step` until `runs` inputs have been tested or a counterexample is found. Discarded inputs
 have their own budget, `maxDiscardRatio * runs`, and do not consume a run. Exhausting that budget
 sets `gaveUp`. -/
-def runCampaign (step : IO TestOutcome) (runs : Nat) (maxDiscardRatio : Nat := 10) :
-    IO CampaignReport := do
+def runCampaign (step : IO TestOutcome) (runs : Nat) (maxDiscardRatio : Nat := 10)
+    (maxSeconds : Option Nat := none) : IO CampaignReport := do
   let discardBudget := maxDiscardRatio * runs
+  let deadline ← match maxSeconds with
+    | some s => pure (some ((← IO.monoMsNow) + 1000 * s))
+    | none => pure none
   let mut report : CampaignReport := { runs := 0, discards := 0, counterexample? := none }
   while report.runs < runs && report.counterexample?.isNone do
+    if let some d := deadline then
+      if (← IO.monoMsNow) ≥ d then break
     match ← step with
     | Except.ok () => report := { report with runs := report.runs + 1 }
     | Except.error .discard =>
@@ -75,9 +80,9 @@ def CampaignReport.exitOnFailure (r : CampaignReport) : IO Unit :=
   if r.counterexample?.isSome || r.gaveUp then IO.Process.exit failureExitCode else pure ()
 
 def campaign (label : String) (step : IO TestOutcome) (runs : Nat)
-    (maxDiscardRatio : Nat := 10) : IO Unit := do
+    (maxDiscardRatio : Nat := 10) (maxSeconds : Option Nat := none) : IO Unit := do
   IO.println s!"[basalt] starting {label} campaign (runs={runs})"
-  let r ← runCampaign step runs maxDiscardRatio
+  let r ← runCampaign step runs maxDiscardRatio maxSeconds
   r.report label
   r.exitOnFailure
 
