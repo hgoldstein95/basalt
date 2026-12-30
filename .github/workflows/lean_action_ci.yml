@@ -21,6 +21,30 @@ jobs:
           lake clean basalt
           lake build --wfail
 
+      - name: Build BasaltLite, which has no Mathlib
+        working-directory: BasaltLite
+        run: lake build --wfail
+
+      # A project may reach both packages, and Lake then accepts two copies of a module only if their
+      # builds agree: on the package name, the options, and the dependencies. `RandomChoice` has the
+      # first two and `PlausibleGen` adds Plausible. SplitMix is compared by revision, because each
+      # checkout links its own copy of the C.
+      - name: Check that BasaltLite and Basalt build the same modules
+        run: |
+          set -euo pipefail
+          same() {
+            local a b
+            a=$(jq -er "$1" "$2")
+            b=$(jq -er "$1" "BasaltLite/$2")
+            [ "$a" = "$b" ] || { echo "::error::$2 and BasaltLite/$2 differ: $a, $b"; exit 1; }
+          }
+          for m in RandomChoice PlausibleGen; do
+            same .depHash ".lake/build/lib/lean/Basalt/$m.trace"
+          done
+          for p in plausible splitmix; do
+            same ".packages[] | select(.name == \"$p\") | .rev" lake-manifest.json
+          done
+
       # `lake check`'s `bwrap` sandbox needs user namespaces, which Ubuntu's AppArmor denies.
       - name: Check axioms
         run: |
