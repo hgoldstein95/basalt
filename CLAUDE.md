@@ -142,6 +142,11 @@ definition, and the definition is right here to run.
   [Basalt/IO/Backend.lean](Basalt/IO/Backend.lean),
   [Basalt/PlausibleGen/Backend.lean](Basalt/PlausibleGen/Backend.lean), and
   [Basalt/Fuzz/Runner.lean](Basalt/Fuzz/Runner.lean).
+- **The Mathlib-free package** — [BasaltLite/](BasaltLite/) builds `Basalt/`'s own files a second
+  time; it has no copies. A new module that a user without proofs would want goes in the list in
+  [BasaltLite/BasaltLite.lean](BasaltLite/BasaltLite.lean). `lake build` at the root does not build
+  it: run `lake build` in `BasaltLite/` after changing the imports of a module it lists. A bump of
+  the toolchain or a dependency, or a `leanOptions` change, is made in both packages, which CI checks.
 - **Coverage-guided fuzzing** (`FuzzGen`, the libFuzzer bridge, the opt-in `basalt-fuzz` executable)
   — [fuzz-run/README.md](fuzz-run/README.md) owns the design, the per-platform build contract, and
   the measured comparison between backends. This is the repo's only FFI and native-link config. A

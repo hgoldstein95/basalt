@@ -117,6 +117,24 @@ lake build BasaltTest     # regression tests
 lake check                # CI's axiom check (macOS: --inadvisably-no-sandbox)
 ```
 
+### Without Mathlib: BasaltLite
+
+To write, run, tune and test with generators but not prove anything about them, depend on
+`BasaltLite` instead. It is a second package in this repository, built from the same source files,
+that does not depend on Mathlib:
+
+```toml
+[[require]]
+name = "BasaltLite"
+git = "https://github.com/hgoldstein95/basalt"
+rev = "main"
+subDir = "BasaltLite"
+```
+
+`import BasaltLite` brings in all of it (`BasaltLite/BasaltLite.lean` is the list), and each module
+keeps the name it has in Basalt (`import Basalt.Combinators`). To prove things about the same
+generators later, require `basalt` as well, at the same revision.
+
 ### Using Basalt from a module
 
 Basalt is written in Lean's module system; a file that is not a `module` imports it as before. In a
@@ -168,6 +186,7 @@ the failure model, the supported platforms, and how fast each backend finds a bu
 
   `Basalt.lean` is the only module that imports the library wholesale; every other module, inside
   the library and out, imports the narrowest thing it needs.
+- `BasaltLite/` — the package without Mathlib: a lakefile and a root module over `Basalt/`'s sources.
 - `BasaltExamples/` — worked generators with correctness proofs. Because each file proves its
   generator's laws, this directory is also most of the effective regression suite for the library's
   lemma sets and tactics.
